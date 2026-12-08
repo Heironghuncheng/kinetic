@@ -67,6 +67,16 @@ impl CudaMixer {
                     "attention by relative distance does not run on CUDA yet".into(),
                 ))
             }
+            Mixer::Sparse(_) => {
+                return Err(LoadError(
+                    "attention over indexed positions does not run on CUDA yet".into(),
+                ))
+            }
+            Mixer::Ngram(_) => {
+                return Err(LoadError(
+                    "hashed n-gram inputs do not run on CUDA yet".into(),
+                ))
+            }
         })
     }
 

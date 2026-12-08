@@ -30,6 +30,7 @@ pub struct DeltaNet<'a> {
     pub conv: Vec<f32>,
     pub conv_taps: usize,
     pub norm: Vec<f32>,
+    pub out_gate: OutGate,
     pub out: Matrix<'a>,
     pub n_k_heads: usize,
     pub n_v_heads: usize,
@@ -38,6 +39,23 @@ pub struct DeltaNet<'a> {
     pub eps: f32,
     /// Set when qkv, z and out were stored folded.
     pub folding: Option<Arc<Folding>>,
+}
+
+/// The nonlinearity on the output gate's projection.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum OutGate {
+    #[default]
+    Silu,
+    Sigmoid,
+}
+
+impl OutGate {
+    fn apply(self, z: f32) -> f32 {
+        match self {
+            OutGate::Silu => silu(z),
+            OutGate::Sigmoid => sigmoid(z),
+        }
+    }
 }
 
 /// The convolution window and the per-head recurrent state.
@@ -229,7 +247,7 @@ impl DeltaNet<'_> {
                 rms_norm(o, &self.norm, self.eps);
                 o.iter_mut()
                     .zip(&z[t * vd + vh * dv..][..dv])
-                    .for_each(|(o, z)| *o *= silu(*z));
+                    .for_each(|(o, z)| *o *= self.out_gate.apply(*z));
             }
         });
 

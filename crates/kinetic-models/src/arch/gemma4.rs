@@ -170,6 +170,7 @@ fn build<'a>(l: &Loader<'a>, b: &Basics) -> Result<Stack<'a>, LoadError> {
         mtp: None,
         per_layer: Some(per_layer),
         network: None,
+        streams: None,
     })
 }
 

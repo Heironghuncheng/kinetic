@@ -6,7 +6,9 @@
 use super::{moe, Family, Stack};
 use std::sync::Arc;
 
-use crate::blocks::{Attention, DeltaNet, Folding, Gate, Mixer, Rope, RopeLayout, SharedKv};
+use crate::blocks::{
+    Attention, DeltaNet, Folding, Gate, Mixer, OutGate, Rope, RopeLayout, SharedKv,
+};
 use crate::folds::Folds;
 use crate::loader::Loader;
 use crate::model::{Layer, Mtp};
@@ -37,6 +39,7 @@ pub(crate) const FAMILY: Family = Family::decoder(&["qwen35", "qwen35moe"], |l, 
         mtp,
         per_layer: None,
         network: None,
+        streams: None,
     })
 });
 
@@ -82,6 +85,7 @@ pub(crate) fn load<'a>(
                     conv: l.vector(&t("ssm_conv1d.weight"), conv_taps * channels)?,
                     conv_taps,
                     norm: l.vector(&t("ssm_norm.weight"), head_v_dim)?,
+                    out_gate: OutGate::Silu,
                     out: l.matrix(&t("ssm_out.weight"), value_dim, d)?,
                     n_k_heads,
                     n_v_heads,

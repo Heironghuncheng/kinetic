@@ -6,7 +6,7 @@ use kinetic_cuda::{
 use super::fold::CudaFolding;
 use super::scratch::{by_width, Needs, Scratch};
 use super::{cuda_error, Gpu};
-use crate::blocks::DeltaNet;
+use crate::blocks::{DeltaNet, OutGate};
 use crate::LoadError;
 
 /// Gated delta-rule linear attention on the device; see [`DeltaNet`].
@@ -26,6 +26,11 @@ pub(super) struct CudaDeltaNet {
 
 impl CudaDeltaNet {
     pub fn upload(gpu: &Gpu, d: &DeltaNet) -> Result<CudaDeltaNet, LoadError> {
+        if d.out_gate != OutGate::Silu {
+            return Err(LoadError(
+                "delta-rule layers with a sigmoid output gate do not run on CUDA yet".into(),
+            ));
+        }
         let matrix = |m| gpu.matrix(m).map_err(cuda_error);
         let vector = |v: &[f32]| gpu.vector(v).map_err(cuda_error);
         Ok(CudaDeltaNet {

@@ -126,6 +126,22 @@ impl<'a> Loader<'a> {
         Ok(Matrix::new(t.ty, self.file.tensor_data(t), rows, cols))
     }
 
+    /// A 2-D weight that stores several projections of the same input one
+    /// after another, as one matrix of `rows[i]` outputs each.
+    pub fn split_rows<const N: usize>(
+        &self,
+        name: &str,
+        cols: usize,
+        rows: [usize; N],
+    ) -> Result<[Matrix<'a>; N], LoadError> {
+        let m = self.matrix(name, cols, rows.iter().sum())?;
+        let mut at = 0;
+        Ok(rows.map(|n| {
+            at += n;
+            m.rows(at - n..at)
+        }))
+    }
+
     /// A 3-D weight of `count` matrices with `cols` inputs and `rows`
     /// outputs each.
     pub fn experts(

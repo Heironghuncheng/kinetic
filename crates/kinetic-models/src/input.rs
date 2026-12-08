@@ -182,6 +182,7 @@ mod tests {
             }],
             mtp: None,
             network: None,
+            streams: None,
             grid_rope,
             taps: Vec::new(),
             shortlist: Default::default(),

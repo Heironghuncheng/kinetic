@@ -127,6 +127,7 @@ pub(crate) fn build<'a>(
         mut mtp,
         per_layer,
         network,
+        streams,
     } = build_layers(&l, &basics)?;
     l.refuse_weight_scales()?;
 
@@ -163,7 +164,11 @@ pub(crate) fn build<'a>(
     if let Some(f) = &folds {
         f.finish()?;
     }
-    let mut output_norm = l.vector(family.output_norm, d)?;
+    // the last mix of a model's streams is its output norm
+    let mut output_norm = match streams {
+        Some(_) => Vec::new(),
+        None => l.vector(family.output_norm, d)?,
+    };
     // scaling the final norm's weights divides the logits through the
     // linear output head
     if family.logit_scale {
@@ -190,6 +195,7 @@ pub(crate) fn build<'a>(
         per_layer,
         mtp,
         network,
+        streams,
         grid_rope: file.header().arch_key("rope.dimension_sections").is_some(),
         taps: Vec::new(),
         shortlist: Default::default(),

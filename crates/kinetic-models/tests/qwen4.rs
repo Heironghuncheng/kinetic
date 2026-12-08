@@ -1,0 +1,250 @@
+//! Qwen4 (`qwen4exp`): a tiny model against reference logits, and an
+//! ignored test against a real file.
+//!
+//! KINETIC_TEST_QWEN4=model-00001-of-00002.gguf cargo test --release -p kinetic-models --test qwen4 -- --ignored
+
+mod inkling_tiny;
+
+use kinetic_gguf::{GgufFile, TensorType, Value};
+
+use inkling_tiny::{write, Memory, Tensor};
+
+const D: u64 = 8;
+const STREAMS: u64 = 2;
+const RANK: u64 = 3;
+const VOCAB: u64 = 12;
+const LAYERS: usize = 4;
+const PLE_LAYER: usize = 1;
+const ATTENTION: usize = 3;
+const MULTIPLIERS: [u64; 3] = [23703573157769, 20109073645365, 8052911324071];
+const TOKENS: [u32; 12] = [3, 7, 1, 9, 11, 4, 4, 2, 8, 5, 0, 6];
+
+/// Names and dimensions of the tiny model's tensors, in the order of the
+/// NumPy reference: two streams of 8, three delta-rule layers, the second
+/// with the n-gram input, and one sparse attention layer that keeps two
+/// blocks of two positions.
+fn tensors() -> Vec<(String, Vec<u64>)> {
+    let w = STREAMS * D;
+    let (ch, z) = (2 * 2 * 4 + 4 * 4, 4 * 4);
+    let mut t: Vec<(String, Vec<u64>)> = [
+        ("token_embd.weight", vec![D, VOCAB]),
+        ("output.weight", vec![D, VOCAB]),
+        ("output_hc_norm.weight", vec![w]),
+        ("output_hc_down.weight", vec![w, RANK]),
+        ("output_hc_up.weight", vec![RANK, w]),
+    ]
+    .into_iter()
+    .map(|(n, d)| (n.to_string(), d))
+    .collect();
+    for i in 0..LAYERS {
+        let mut add = |name: &str, dims: Vec<u64>| t.push((format!("blk.{i}.{name}"), dims));
+        for m in ["attn", "ffn"] {
+            add(&format!("hc_{m}_norm.weight"), vec![w]);
+            add(
+                &format!("hc_{m}_down_inject.weight"),
+                vec![w, RANK + STREAMS],
+            );
+            add(&format!("hc_{m}_up.weight"), vec![RANK, w]);
+        }
+        if i == PLE_LAYER {
+            add("ple_key.weight", vec![8, w]);
+            add("ple_value.weight", vec![8, D]);
+            add("ple_norm_key.weight", vec![w]);
+            add("ple_norm_query.weight", vec![w]);
+            add("ple_norm_conv.weight", vec![w]);
+            add("ple_conv1d.weight", vec![4, w]);
+        }
+        if i == ATTENTION {
+            add("attn_q.weight", vec![D, 16]);
+            add("attn_k.weight", vec![D, 4]);
+            add("attn_v.weight", vec![D, 4]);
+            add("attn_output.weight", vec![8, D]);
+            add("attn_q_norm.weight", vec![4]);
+            add("attn_k_norm.weight", vec![4]);
+            add("indexer.q_proj.weight", vec![D, 8]);
+            add("indexer.k_proj.weight", vec![D, 4]);
+            add("indexer.q_norm.weight", vec![4]);
+            add("indexer.k_norm.weight", vec![4]);
+        } else {
+            add("attn_qkv_gate.weight", vec![D, ch + z]);
+            add("ssm_beta_alpha.weight", vec![D, 8]);
+            add("ssm_conv1d.weight", vec![4, ch]);
+            add("ssm_dt.bias", vec![4]);
+            add("ssm_a", vec![4]);
+            add("ssm_norm.weight", vec![4]);
+            add("ssm_out.weight", vec![z, D]);
+        }
+        add("ffn_gate_inp.weight", vec![D, 4]);
+        add("ffn_gate_inp_shexp.weight", vec![D]);
+        add("ffn_gate_exps.weight", vec![D, 4, 4]);
+        add("ffn_up_exps.weight", vec![D, 4, 4]);
+        add("ffn_down_exps.weight", vec![4, D, 4]);
+        add("ffn_gate_shexp.weight", vec![D, 4]);
+        add("ffn_up_shexp.weight", vec![D, 4]);
+        add("ffn_down_shexp.weight", vec![4, D]);
+    }
+    t.push(("per_layer_token_embd.weight".into(), vec![2, 28]));
+    t
+}
+
+fn tiny() -> Memory {
+    let tensors: Vec<Tensor> = tensors()
+        .into_iter()
+        .enumerate()
+        .map(|(k, (name, dims))| {
+            let n: u64 = dims.iter().product();
+            let shift = match () {
+                _ if name.contains("norm") => 1.0,
+                _ if name.ends_with("ssm_a") => -1.0,
+                _ => 0.0,
+            };
+            let bytes = (0..n as usize)
+                .flat_map(|i| {
+                    let v = (((i * (2 * k + 3)) % 17) as f32 - 8.0) * 0.07 + shift;
+                    v.to_le_bytes()
+                })
+                .collect();
+            (name, dims, TensorType::F32, bytes)
+        })
+        .collect();
+    let u32s = |v: &[u32]| Value::Array(v.iter().map(|&x| Value::U32(x)).collect());
+    let keys = vec![
+        ("block_count", Value::U32(LAYERS as u32)),
+        ("context_length", Value::U32(64)),
+        ("embedding_length", Value::U32(D as u32)),
+        ("attention.head_count", Value::U32(2)),
+        ("attention.head_count_kv", Value::U32(1)),
+        ("attention.layer_norm_rms_epsilon", Value::F32(1e-6)),
+        ("attention.key_length", Value::U32(4)),
+        ("attention.value_length", Value::U32(4)),
+        ("expert_count", Value::U32(4)),
+        ("expert_used_count", Value::U32(2)),
+        ("expert_feed_forward_length", Value::U32(4)),
+        ("expert_shared_feed_forward_length", Value::U32(4)),
+        ("nextn_predict_layers", Value::U32(0)),
+        ("ssm.conv_kernel", Value::U32(4)),
+        ("ssm.state_size", Value::U32(4)),
+        ("ssm.group_count", Value::U32(2)),
+        ("ssm.time_step_rank", Value::U32(4)),
+        ("ssm.inner_size", Value::U32(16)),
+        (
+            "attention.recurrent_layers",
+            Value::Array((0..LAYERS).map(|i| Value::Bool(i != ATTENTION)).collect()),
+        ),
+        ("full_attention_interval", Value::U32(4)),
+        ("rope.dimension_count", Value::U32(4)),
+        ("rope.freq_base", Value::F32(10000.0)),
+        ("rope.dimension_sections", u32s(&[1, 1, 0, 0])),
+        ("hyper_connection.count", Value::U32(STREAMS as u32)),
+        ("hyper_connection.low_rank", Value::U32(RANK as u32)),
+        ("attention.indexer.head_count", Value::U32(2)),
+        ("attention.indexer.key_length", Value::U32(4)),
+        ("attention.indexer.top_k", Value::U32(4)),
+        ("attention.compress_ratios", u32s(&[0, 0, 0, 2])),
+        ("ple.layers", u32s(&[PLE_LAYER as u32])),
+        ("ple.ngram_size", Value::U32(3)),
+        ("ple.heads_per_ngram", Value::U32(2)),
+        ("ple.conv_kernel", Value::U32(4)),
+        ("ple.eos_token_id", Value::U32(11)),
+        ("ple.image_token_id", Value::U32(10)),
+        ("embedding_length_per_layer_input", Value::U32(2)),
+        (
+            "ple.layer_multipliers",
+            Value::Array(MULTIPLIERS.iter().map(|&m| Value::U64(m)).collect()),
+        ),
+        ("ple.head_offsets", u32s(&[0, 7, 14, 21])),
+        ("ple.head_vocab_sizes", u32s(&[7, 7, 7, 7])),
+    ];
+    write("qwen4exp", keys, &tensors)
+}
+
+fn logits(model: &kinetic_models::Model, batches: &[usize]) -> Vec<f32> {
+    let mut state = model.new_state();
+    let mut logits = Vec::new();
+    let mut at = 0;
+    for &n in batches {
+        logits.extend(model.run(&mut state, &TOKENS[at..at + n], true).logits);
+        at += n;
+    }
+    logits
+}
+
+/// Logits after each token, whichever way the tokens are batched, against
+/// values computed in NumPy (float64) from the graph of llama.cpp's
+/// src/models/qwen4exp.cpp on the same weights; the sparse layer drops
+/// blocks from the sixth token on.
+#[test]
+fn tiny_model_matches_the_reference() {
+    let file = tiny();
+    let model = kinetic_models::load(&file).unwrap();
+    assert_eq!(model.n_vocab(), VOCAB as usize);
+    let mut first: Option<Vec<f32>> = None;
+    for batches in [&[12][..], &[5, 4, 3], &[1; 12]] {
+        let logits = logits(&model, batches);
+        for (i, (got, want)) in logits.iter().zip(LOGITS).enumerate() {
+            assert!(
+                (got - want).abs() < 1e-4,
+                "{batches:?}, logit {i}: {got} against {want}"
+            );
+        }
+        match &first {
+            Some(f) => assert_eq!(f, &logits, "{batches:?} differs from one batch"),
+            None => first = Some(logits),
+        }
+    }
+}
+
+/// Rolling back part of a batch, and truncating to a mark, leave the state
+/// that running only the kept tokens leaves.
+#[test]
+fn rollback_and_truncation_match_running_less() {
+    let file = tiny();
+    let model = kinetic_models::load(&file).unwrap();
+    let want = logits(&model, &[12]);
+    let vocab = VOCAB as usize;
+
+    let mut state = model.new_state();
+    model.forward_batch(&mut state, &TOKENS[..6]);
+    model.checkpoint(&mut state);
+    model.forward_batch(&mut state, &[5, 5, 5]);
+    model.rollback(&mut state, 0);
+    let got = model.run(&mut state, &TOKENS[6..], true).logits;
+    assert_eq!(got, want[6 * vocab..]);
+
+    let mut state = model.new_state();
+    model.forward_batch(&mut state, &TOKENS[..7]);
+    model.mark(&mut state);
+    model.forward_batch(&mut state, &[1, 2, 3]);
+    assert_eq!(model.truncate(&mut state, 7), 7);
+    let got = model.run(&mut state, &TOKENS[7..], true).logits;
+    assert_eq!(got, want[7 * vocab..]);
+}
+
+/// Loads a real file, every tensor and key read, and runs two tokens.
+#[test]
+#[ignore]
+fn loads_and_runs_a_real_file() {
+    let path = std::env::var("KINETIC_TEST_QWEN4").expect("set KINETIC_TEST_QWEN4");
+    let file = GgufFile::open(&path).unwrap();
+    let model = kinetic_models::load(&file).unwrap();
+    let mut state = model.new_state();
+    let logits = model.forward_batch(&mut state, &[9707, 11]);
+    assert_eq!(logits.len(), model.n_vocab());
+    assert!(logits.iter().all(|l| l.is_finite()));
+}
+
+#[rustfmt::skip]
+const LOGITS: [f32; 144] = [
+    0.85307, 0.102223, -0.0727132, 0.830532, -0.657156, -0.0952516, 0.0416255, -0.679694, -0.0533388, 0.0190871, -0.461002, -0.0758771,
+    -0.996767, -0.394141, 0.440539, -0.969378, 0.884779, 0.467928, -0.640263, 0.912168, -0.193764, -0.612874, 1.05921, -0.166376,
+    -0.351199, 0.0653267, -0.119483, -0.29232, -0.0788032, -0.0606033, -0.520647, -0.0199241, 1.11014, -0.461768, -0.132733, 1.16902,
+    0.819681, 0.00710114, -0.420901, 0.763825, -0.634888, -0.476758, 0.326657, -0.690745, 1.09167, 0.270801, -1.02871, 1.03581,
+    -0.935477, 0.411666, -0.0612827, -0.875302, 0.566878, -0.00110823, 0.337362, 0.627053, -0.579077, 0.397537, 0.25793, -0.518903,
+    -0.0915422, 0.0332188, -0.784506, 0.00675263, -0.00653712, -0.686211, 0.115688, 0.0917578, 0.076151, 0.213983, 0.440849, 0.174446,
+    -0.559236, 0.0926029, -0.619057, -0.451669, 0.536884, -0.511489, 0.342592, 0.644451, -0.402032, 0.45016, 0.388206, -0.294464,
+    -0.40625, 0.539921, 0.666655, -0.417947, 0.011778, 0.654958, -0.00790092, 8.15448e-05, -0.608503, -0.0195974, -0.215467, -0.6202,
+    0.525591, 0.374168, 0.0742301, 0.500525, -0.414638, 0.0491646, 0.46113, -0.439704, -0.635742, 0.436064, -0.407219, -0.660808,
+    0.268981, -0.717149, -0.1435, 0.339397, -0.0289233, -0.0730837, 0.364007, 0.0414927, 0.475862, 0.434423, -0.254866, 0.546278,
+    0.610851, 0.148203, 0.0907161, 0.534239, 0.167597, 0.0141047, 0.270255, 0.0909859, -0.577283, 0.193644, -0.478162, -0.653895,
+    0.805084, 0.36199, -0.370419, 0.817087, -0.710623, -0.358416, -0.0115068, -0.698619, 0.261059, 0.000496247, -0.615019, 0.273062,
+];

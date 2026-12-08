@@ -334,6 +334,11 @@ impl<'m> CudaModel<'m> {
         context: usize,
         placement: Placement,
     ) -> Result<CudaModel<'m>, LoadError> {
+        if model.streams.is_some() {
+            return Err(LoadError(
+                "a residual of several streams does not run on CUDA yet".into(),
+            ));
+        }
         let count = Device::count().map_err(cuda_error)?;
         let device = |d: usize| -> Result<Gpu, LoadError> {
             if d >= count {

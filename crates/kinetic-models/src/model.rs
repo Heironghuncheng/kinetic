@@ -4,7 +4,9 @@ use kinetic_cpu::{matmul, pool, rms_norm};
 use kinetic_quant::{dequantize_row, Matrix};
 
 use crate::arch::inkling2::Network;
-use crate::blocks::{end_lending, lend_kv, Folding, Mixer, MixerState, Moe, Part, SwiGlu, Tree};
+use crate::blocks::{
+    end_lending, lend_kv, Folding, Mixer, MixerState, Moe, Part, Streams, SwiGlu, Tree,
+};
 use crate::convoy::{Convoy, Seat};
 use crate::head::Shortlist;
 use crate::per_layer::PerLayer;
@@ -85,18 +87,25 @@ impl Layer<'_> {
 
         h.copy_from_slice(x);
         norm(&mut h, &self.ffn_norm);
-        let mut ffn = match &self.ffn {
-            Some(f) => f.forward(&h),
-            None => vec![0.0; h.len()],
-        };
-        if let Some(moe) = &self.experts {
-            moe.forward_layer(x, &h, &mut ffn, eps);
-        }
+        let mut ffn = self.feed_forward(x, &h, eps);
         norm(&mut ffn, &self.ffn_out_norm);
         add(x, &ffn);
         if let Some(s) = self.output_scale {
             x.iter_mut().for_each(|v| *v *= s);
         }
+    }
+
+    /// The output of the feed-forward and the experts for `h`, their
+    /// normalized input, in a layer whose input is `x`.
+    pub(crate) fn feed_forward(&self, x: &[f32], h: &[f32], eps: f32) -> Vec<f32> {
+        let mut ffn = match &self.ffn {
+            Some(f) => f.forward(h),
+            None => vec![0.0; h.len()],
+        };
+        if let Some(moe) = &self.experts {
+            moe.forward_layer(x, h, &mut ffn, eps);
+        }
+        ffn
     }
 }
 
@@ -130,6 +139,8 @@ pub struct Model<'a> {
     /// Whether any weight was stored folded.
     #[cfg(any(feature = "cuda", feature = "vulkan"))]
     pub(crate) folded: bool,
+    /// Empty when the model has [`Model::streams`], whose last mix is the
+    /// output norm.
     pub(crate) output_norm: Vec<f32>,
     /// Logits pass through `cap * tanh(logit / cap)`.
     pub(crate) logit_cap: Option<f32>,
@@ -139,6 +150,9 @@ pub struct Model<'a> {
     /// Runs the layers, for models whose layers do not run one after
     /// another on one residual stream.
     pub(crate) network: Option<Network<'a>>,
+    /// Runs the layers on a residual of several streams, whose last mix is
+    /// the output norm, for models built that way.
+    pub(crate) streams: Option<Streams<'a>>,
     /// Whether attention takes (time, row, column) rotary positions, which
     /// give an image fewer positions than it has tokens.
     pub(crate) grid_rope: bool,
@@ -153,8 +167,9 @@ pub struct Model<'a> {
 /// One sequence's run in a pass that several share.
 pub(crate) struct Lane {
     state: State,
-    /// Input embeddings, `n_embd` values per row.
+    /// Input embeddings, `n_embd` values per row, and their tokens.
     x: Vec<f32>,
+    tokens: Vec<u32>,
     /// Per-layer inputs of the rows, when the model has them.
     inputs: Vec<f32>,
     all_logits: bool,
@@ -403,11 +418,12 @@ impl Model<'_> {
             .as_ref()
             .map_or_else(Vec::new, |p| p.inputs(tokens, &x, self.eps));
         if grid.is_some() || tree.is_some() || !self.taps.is_empty() {
-            return self.run_alone(state, x, &inputs, grid, tree, all_logits, top);
+            return self.run_alone(state, x, tokens, &inputs, grid, tree, all_logits, top);
         }
         let lane = Lane {
             state: std::mem::replace(state, State::placeholder()),
             x,
+            tokens: tokens.to_vec(),
             inputs,
             all_logits,
             top,
@@ -423,17 +439,27 @@ impl Model<'_> {
         if let [lane] = &mut lanes[..] {
             let (x, all, top) = (std::mem::take(&mut lane.x), lane.all_logits, lane.top);
             let inputs = std::mem::take(&mut lane.inputs);
-            let forward = self.run_alone(&mut lane.state, x, &inputs, None, None, all, top);
+            let tokens = std::mem::take(&mut lane.tokens);
+            let forward =
+                self.run_alone(&mut lane.state, x, &tokens, &inputs, None, None, all, top);
             let lane = lanes.pop().expect("one lane");
             return vec![(lane.state, forward)];
         }
-        if self.network.is_some() {
+        if self.network.is_some() || self.streams.is_some() {
             return lanes
                 .into_iter()
                 .map(|mut l| {
                     let (all, top) = (l.all_logits, l.top);
-                    let forward =
-                        self.run_alone(&mut l.state, l.x, &l.inputs, None, None, all, top);
+                    let forward = self.run_alone(
+                        &mut l.state,
+                        l.x,
+                        &l.tokens,
+                        &l.inputs,
+                        None,
+                        None,
+                        all,
+                        top,
+                    );
                     (l.state, forward)
                 })
                 .collect();
@@ -544,6 +570,7 @@ impl Model<'_> {
         &self,
         state: &mut State,
         mut x: Vec<f32>,
+        tokens: &[u32],
         inputs: &[f32],
         grid: Option<&[[usize; 3]]>,
         tree: Option<&Tree>,
@@ -553,7 +580,21 @@ impl Model<'_> {
         let d = self.n_embd;
         let pos0 = state.pos - state.rope_shift();
         let mut tapped = vec![Vec::new(); self.taps.len()];
-        if let Some(network) = &self.network {
+        if let Some(streams) = &self.streams {
+            assert!(grid.is_none(), "this model takes no images");
+            let mut take = |i: usize, mean: &[f32]| tap(&self.taps, i, mean, &mut tapped);
+            let taps =
+                (!self.taps.is_empty()).then_some(&mut take as &mut dyn FnMut(usize, &[f32]));
+            x = streams.forward(
+                &self.layers,
+                &x,
+                tokens,
+                pos0,
+                tree,
+                &mut state.layers,
+                taps,
+            );
+        } else if let Some(network) = &self.network {
             assert!(grid.is_none(), "this model takes no images");
             x = network.forward(
                 &self.layers,
@@ -580,7 +621,9 @@ impl Model<'_> {
         }
         state.pos += x.len() / d;
 
-        self.norm_rows(&mut x, &self.output_norm);
+        if self.streams.is_none() {
+            self.norm_rows(&mut x, &self.output_norm);
+        }
         let rows = if all_logits {
             &x[..]
         } else {

@@ -73,7 +73,8 @@ mod tests {
 
     use super::Tree;
     use crate::blocks::{
-        Attention, DeltaNet, Gate, Mamba2, Mixer, Rope, RopeLayout, SharedKv, ShortConv,
+        Attention, DeltaNet, Gate, Mamba2, Mixer, OutGate, Rope, RopeLayout, SharedKv, ShortConv,
+        SparseAttention,
     };
 
     /// Two trees side by side: rows 0 and 8 follow the tokens before.
@@ -177,6 +178,7 @@ mod tests {
             conv: random(channels * taps, &mut 11),
             conv_taps: taps,
             norm: vec![1.0; dv],
+            out_gate: OutGate::Silu,
             out: matrix(&w[4], D, nv * dv),
             n_k_heads: nk,
             n_v_heads: nv,
@@ -217,12 +219,38 @@ mod tests {
     #[test]
     fn parallel_tree_rows_match_their_paths_alone() {
         let w = weights(&[(32, D), (D, 8), (D, D), (D, D), (D, D), (D, D)], &mut 21);
-        let attention = Attention {
+        check(&Mixer::Parallel(vec![
+            Mixer::Attention(attention(&w[2..6])),
+            Mixer::Mamba2(mamba2(&w, &mut 23)),
+        ]));
+    }
+
+    /// Blocks of two positions, of which a query keeps one, so most rows
+    /// drop positions.
+    #[test]
+    fn sparse_tree_rows_match_their_paths_alone() {
+        let w = weights(&[(D, D), (D, D), (D, D), (D, D), (8, D), (4, D)], &mut 27);
+        check(&Mixer::Sparse(Box::new(SparseAttention {
+            attention: attention(&w[..4]),
+            q: matrix(&w[4], 8, D),
+            k: matrix(&w[5], 4, D),
+            q_norm: random(4, &mut 29),
+            k_norm: random(4, &mut 31),
+            head_dim: 4,
+            ratio: 2,
+            top: 1,
+        })));
+    }
+
+    /// Two heads of plain attention on query, key, value and output weights
+    /// `w`.
+    fn attention(w: &[Vec<u8>]) -> Attention<'_> {
+        Attention {
             folding: None,
-            q: matrix(&w[2], D, D),
-            k: matrix(&w[3], D, D),
-            v: matrix(&w[4], D, D),
-            o: matrix(&w[5], D, D),
+            q: matrix(&w[0], D, D),
+            k: matrix(&w[1], D, D),
+            v: matrix(&w[2], D, D),
+            o: matrix(&w[3], D, D),
             gate: Gate::None,
             q_bias: None,
             k_bias: None,
@@ -245,11 +273,7 @@ mod tests {
             v_norm: None,
             shared_kv: SharedKv::No,
             eps: 1e-6,
-        };
-        check(&Mixer::Parallel(vec![
-            Mixer::Attention(attention),
-            Mixer::Mamba2(mamba2(&w, &mut 23)),
-        ]));
+        }
     }
 
     #[test]
