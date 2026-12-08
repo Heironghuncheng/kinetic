@@ -16,17 +16,27 @@ use kinetic_models::cuda::{CudaModel, CudaRunner, Placement};
 
 use inkling_tiny::{write, Memory, Tensor};
 
-const D: u64 = 256;
+const D: u64 = 512;
 const STREAMS: u64 = 4;
 const RANK: u64 = 32;
 const VOCAB: u64 = 64;
 const LAYERS: usize = 4;
 const PLE_LAYER: usize = 1;
 const ATTENTION: usize = 3;
-const HEAD: u64 = 128;
+/// Heads as Qwen4's: attention heads of 256 sharing key heads in pairs,
+/// delta-rule value heads reading key heads of 128 in turn.
+const HEADS: u64 = 4;
+const KV_HEADS: u64 = 2;
+const HEAD: u64 = 256;
+const K_HEADS: u64 = 2;
+const V_HEADS: u64 = 4;
+const STATE: u64 = 128;
+const INDEX: u64 = 128;
 const EXPERTS: u64 = 8;
 const N_FF: u64 = 64;
-const PLE_DIM: u64 = 64;
+const PLE_DIM: u64 = 32;
+/// Table heads per n-gram length; two lengths.
+const PLE_HEADS: u64 = 8;
 /// Blocks of four positions, two kept: tokens from the twelfth on attend
 /// to part of their past.
 const RATIO: u32 = 4;
@@ -39,7 +49,7 @@ const CONTEXT: usize = 128;
 
 fn tensors() -> Vec<(String, Vec<u64>, TensorType)> {
     let w = STREAMS * D;
-    let (key, value) = (HEAD, 2 * HEAD);
+    let (key, value) = (K_HEADS * STATE, V_HEADS * STATE);
     let (ch, z) = (2 * key + value, value);
     let f32 = TensorType::F32;
     let mut t: Vec<(String, Vec<u64>, TensorType)> = vec![
@@ -63,7 +73,7 @@ fn tensors() -> Vec<(String, Vec<u64>, TensorType)> {
             add(&format!("hc_{m}_up.weight"), vec![RANK, w], f32);
         }
         if i == PLE_LAYER {
-            let e = 4 * PLE_DIM;
+            let e = 2 * PLE_HEADS * PLE_DIM;
             add("ple_key.weight", vec![e, w], TensorType::BF16);
             add("ple_value.weight", vec![e, D], TensorType::BF16);
             add("ple_norm_key.weight", vec![w], f32);
@@ -72,23 +82,27 @@ fn tensors() -> Vec<(String, Vec<u64>, TensorType)> {
             add("ple_conv1d.weight", vec![4, w], f32);
         }
         if i == ATTENTION {
-            add("attn_q.weight", vec![D, 4 * HEAD], f32);
-            add("attn_k.weight", vec![D, HEAD], f32);
-            add("attn_v.weight", vec![D, HEAD], f32);
-            add("attn_output.weight", vec![2 * HEAD, D], f32);
+            add("attn_q.weight", vec![D, 2 * HEADS * HEAD], f32);
+            add("attn_k.weight", vec![D, KV_HEADS * HEAD], f32);
+            add("attn_v.weight", vec![D, KV_HEADS * HEAD], f32);
+            add("attn_output.weight", vec![HEADS * HEAD, D], f32);
             add("attn_q_norm.weight", vec![HEAD], f32);
             add("attn_k_norm.weight", vec![HEAD], f32);
-            add("indexer.q_proj.weight", vec![D, 2 * HEAD], TensorType::BF16);
-            add("indexer.k_proj.weight", vec![D, HEAD], TensorType::BF16);
-            add("indexer.q_norm.weight", vec![HEAD], f32);
-            add("indexer.k_norm.weight", vec![HEAD], f32);
+            add(
+                "indexer.q_proj.weight",
+                vec![D, 4 * INDEX],
+                TensorType::BF16,
+            );
+            add("indexer.k_proj.weight", vec![D, INDEX], TensorType::BF16);
+            add("indexer.q_norm.weight", vec![INDEX], f32);
+            add("indexer.k_norm.weight", vec![INDEX], f32);
         } else {
             add("attn_qkv_gate.weight", vec![D, ch + z], f32);
-            add("ssm_beta_alpha.weight", vec![D, 4], f32);
+            add("ssm_beta_alpha.weight", vec![D, 2 * V_HEADS], f32);
             add("ssm_conv1d.weight", vec![4, ch], f32);
-            add("ssm_dt.bias", vec![2], f32);
-            add("ssm_a", vec![2], f32);
-            add("ssm_norm.weight", vec![HEAD], f32);
+            add("ssm_dt.bias", vec![V_HEADS], f32);
+            add("ssm_a", vec![V_HEADS], f32);
+            add("ssm_norm.weight", vec![STATE], f32);
             add("ssm_out.weight", vec![z, D], f32);
         }
         add("ffn_gate_inp.weight", vec![D, EXPERTS], f32);
@@ -112,7 +126,12 @@ fn tensors() -> Vec<(String, Vec<u64>, TensorType)> {
         add("ffn_up_shexp.weight", vec![D, N_FF], f32);
         add("ffn_down_shexp.weight", vec![N_FF, D], f32);
     }
-    t.push(("per_layer_token_embd.weight".into(), vec![PLE_DIM, 28], f32));
+    let rows = 2 * PLE_HEADS * 7;
+    t.push((
+        "per_layer_token_embd.weight".into(),
+        vec![PLE_DIM, rows],
+        f32,
+    ));
     t
 }
 
@@ -173,12 +192,13 @@ fn tiny() -> Memory {
         })
         .collect();
     let u32s = |v: &[u32]| Value::Array(v.iter().map(|&x| Value::U32(x)).collect());
+    let offsets: Vec<u32> = (0..2 * PLE_HEADS as u32).map(|h| 7 * h).collect();
     let keys = vec![
         ("block_count", Value::U32(LAYERS as u32)),
         ("context_length", Value::U32(CONTEXT as u32)),
         ("embedding_length", Value::U32(D as u32)),
-        ("attention.head_count", Value::U32(2)),
-        ("attention.head_count_kv", Value::U32(1)),
+        ("attention.head_count", Value::U32(HEADS as u32)),
+        ("attention.head_count_kv", Value::U32(KV_HEADS as u32)),
         ("attention.layer_norm_rms_epsilon", Value::F32(1e-6)),
         ("attention.key_length", Value::U32(HEAD as u32)),
         ("attention.value_length", Value::U32(HEAD as u32)),
@@ -188,10 +208,10 @@ fn tiny() -> Memory {
         ("expert_shared_feed_forward_length", Value::U32(N_FF as u32)),
         ("nextn_predict_layers", Value::U32(0)),
         ("ssm.conv_kernel", Value::U32(4)),
-        ("ssm.state_size", Value::U32(HEAD as u32)),
-        ("ssm.group_count", Value::U32(1)),
-        ("ssm.time_step_rank", Value::U32(2)),
-        ("ssm.inner_size", Value::U32(2 * HEAD as u32)),
+        ("ssm.state_size", Value::U32(STATE as u32)),
+        ("ssm.group_count", Value::U32(K_HEADS as u32)),
+        ("ssm.time_step_rank", Value::U32(V_HEADS as u32)),
+        ("ssm.inner_size", Value::U32((V_HEADS * STATE) as u32)),
         (
             "attention.recurrent_layers",
             Value::Array((0..LAYERS).map(|i| Value::Bool(i != ATTENTION)).collect()),
@@ -202,13 +222,13 @@ fn tiny() -> Memory {
         ("rope.dimension_sections", u32s(&[11, 11, 10, 0])),
         ("hyper_connection.count", Value::U32(STREAMS as u32)),
         ("hyper_connection.low_rank", Value::U32(RANK as u32)),
-        ("attention.indexer.head_count", Value::U32(2)),
-        ("attention.indexer.key_length", Value::U32(HEAD as u32)),
+        ("attention.indexer.head_count", Value::U32(4)),
+        ("attention.indexer.key_length", Value::U32(INDEX as u32)),
         ("attention.indexer.top_k", Value::U32(TOP_K)),
         ("attention.compress_ratios", u32s(&[0, 0, 0, RATIO])),
         ("ple.layers", u32s(&[PLE_LAYER as u32])),
         ("ple.ngram_size", Value::U32(3)),
-        ("ple.heads_per_ngram", Value::U32(2)),
+        ("ple.heads_per_ngram", Value::U32(PLE_HEADS as u32)),
         ("ple.conv_kernel", Value::U32(4)),
         ("ple.eos_token_id", Value::U32(11)),
         ("ple.image_token_id", Value::U32(10)),
@@ -220,8 +240,8 @@ fn tiny() -> Memory {
             "ple.layer_multipliers",
             Value::Array(MULTIPLIERS.iter().map(|&m| Value::U64(m)).collect()),
         ),
-        ("ple.head_offsets", u32s(&[0, 7, 14, 21])),
-        ("ple.head_vocab_sizes", u32s(&[7, 7, 7, 7])),
+        ("ple.head_offsets", u32s(&offsets)),
+        ("ple.head_vocab_sizes", u32s(&[7; 2 * PLE_HEADS as usize])),
     ];
     write("qwen4exp", keys, &tensors)
 }
@@ -279,15 +299,23 @@ fn qwen4_on_cuda_matches_the_cpu_and_changes_no_bit() {
 }
 
 /// The same checks of exactness on a real file, whose experts mostly live
-/// off the device: KINETIC_TEST_QWEN4=model-00001-of-00002.gguf.
+/// off the device: KINETIC_TEST_QWEN4=model-00001-of-00002.gguf. The device
+/// needs room for two sequences beside a gigabyte of experts.
 #[test]
 #[ignore = "needs KINETIC_TEST_QWEN4 and a CUDA device"]
 fn a_real_file_changes_no_bit() {
     let path = std::env::var("KINETIC_TEST_QWEN4").expect("set KINETIC_TEST_QWEN4");
     let file = kinetic_gguf::GgufFile::open(&path).unwrap();
     let model = kinetic_models::load(&file).unwrap();
-    let gpu = CudaModel::load(&model, CONTEXT).unwrap();
-    assert!(gpu.stats().is_some());
+    // a smaller expert cache leaves room for the second sequence the checks run
+    let placement = Placement {
+        expert_cache: Some(1 << 30),
+        ..Placement::default()
+    };
+    let gpu = CudaModel::load_with(&model, CONTEXT, placement).unwrap();
+    if let Some(plan) = gpu.plan() {
+        eprintln!("{plan}");
+    }
     exactness(&gpu, &model);
     let stats = gpu.stats().unwrap();
     eprintln!("{stats}");
