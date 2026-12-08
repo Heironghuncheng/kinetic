@@ -386,6 +386,12 @@ impl<'m> CudaModel<'m> {
             })
             .collect::<Result<Vec<_>, LoadError>>()?;
         let moes = routed_experts(model)?;
+        if model.streams.is_some() && moes.is_none() {
+            return Err(LoadError(
+                "a residual of several streams runs on CUDA only in models with routed experts"
+                    .into(),
+            ));
+        }
         if !others.is_empty() {
             check_splits(model, moes.is_some())?;
         }
