@@ -164,6 +164,11 @@ impl Batch {
         self.len() == 0
     }
 
+    /// The token ids last set.
+    pub fn tokens(&self) -> &[u32] {
+        &self.host[1..1 + self.len()]
+    }
+
     /// Position of the first token.
     pub fn pos(&self) -> usize {
         self.host[0] as usize
