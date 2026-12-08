@@ -143,7 +143,9 @@ impl Offload<'_> {
         self.stats.host_bytes += (host_experts * bytes) as u64;
         self.stats.loaded += loads.len() as u64;
         self.stats.loaded_bytes += (loads.len() * bytes) as u64;
+        let start = Instant::now();
         self.load(l, &loads, gpu)?;
+        self.stats.load_seconds += start.elapsed().as_secs_f64();
         Ok(place)
     }
 
@@ -222,8 +224,9 @@ impl Offload<'_> {
         }
         let start = Instant::now();
         let outputs = super::run_host(&self.moes[l], h, jobs);
-        self.costs
-            .observe_host(self.expected_host, start.elapsed().as_secs_f64());
+        let seconds = start.elapsed().as_secs_f64();
+        self.costs.observe_host(self.expected_host, seconds);
+        self.stats.host_seconds += seconds;
         outputs
     }
 

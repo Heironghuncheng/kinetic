@@ -66,6 +66,13 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 fn report(gpu: &CudaModel) {
     if let Some(stats) = gpu.stats() {
         println!("{stats}");
+        let per_token = |s: f64| 1e3 * s / stats.tokens.max(1) as f64;
+        println!(
+            "per token: {:.1} ms waiting for the device's routing, {:.1} ms running experts on the host, {:.1} ms staging copies",
+            per_token(stats.wait_seconds),
+            per_token(stats.host_seconds),
+            per_token(stats.load_seconds),
+        );
     }
     gpu.reset_stats();
 }

@@ -28,6 +28,8 @@ mod place;
 mod tests;
 mod work;
 
+use std::time::Instant;
+
 use kinetic_cuda::{
     expert_block, DeviceBuffer, DeviceMatrix, ExpertArena, ExpertMix, ExpertProduct, GateLogits,
     GemvInput, Kernels, Q8kRows, Routing, Stream, EXPERT_GROUP, EXPERT_WIDE, Q8K_BLOCK,
@@ -200,7 +202,9 @@ impl CudaExperts {
         let size = group_size(&gpu.kernels, moe, n);
         let g = self.gates.rows();
         work.ready.record(stream)?;
+        let waiting = Instant::now();
         off.wait(&work.ready)?;
+        off.stats.wait_seconds += waiting.elapsed().as_secs_f64();
         let down = work.down.as_slice();
         let (gates, h) = (down[..n * g].to_vec(), down[n * g..n * g + n * d].to_vec());
 
