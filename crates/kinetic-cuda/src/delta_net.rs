@@ -36,6 +36,8 @@ pub struct DeltaShape {
     pub head_v_dim: usize,
     pub conv_taps: usize,
     pub eps: f32,
+    /// The output gate is `sigmoid(z)` instead of `silu(z)`.
+    pub sigmoid_gate: bool,
 }
 
 impl DeltaShape {
@@ -246,6 +248,7 @@ struct DeltaArgs {
     head_v_dim: u32,
     eps: f32,
     q_scale: f32,
+    sigmoid_gate: u32,
 }
 
 impl DeltaArgs {
@@ -278,6 +281,7 @@ impl DeltaArgs {
             head_v_dim: s.head_v_dim as u32,
             eps: s.eps,
             q_scale: 1.0 / (s.head_k_dim as f32).sqrt(),
+            sigmoid_gate: s.sigmoid_gate.into(),
         }
     }
 }

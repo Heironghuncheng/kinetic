@@ -26,11 +26,6 @@ pub(super) struct CudaDeltaNet {
 
 impl CudaDeltaNet {
     pub fn upload(gpu: &Gpu, d: &DeltaNet) -> Result<CudaDeltaNet, LoadError> {
-        if d.out_gate != OutGate::Silu {
-            return Err(LoadError(
-                "delta-rule layers with a sigmoid output gate do not run on CUDA yet".into(),
-            ));
-        }
         let matrix = |m| gpu.matrix(m).map_err(cuda_error);
         let vector = |v: &[f32]| gpu.vector(v).map_err(cuda_error);
         Ok(CudaDeltaNet {
@@ -41,6 +36,7 @@ impl CudaDeltaNet {
                 head_v_dim: d.head_v_dim,
                 conv_taps: d.conv_taps,
                 eps: d.eps,
+                sigmoid_gate: d.out_gate == OutGate::Sigmoid,
             },
             qkv: matrix(&d.qkv)?,
             z: matrix(&d.z)?,

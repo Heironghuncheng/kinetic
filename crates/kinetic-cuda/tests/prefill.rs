@@ -249,6 +249,7 @@ fn chunked_delta_rule_matches_steps() {
         head_v_dim: 128,
         conv_taps: 4,
         eps: 1e-6,
+        sigmoid_gate: false,
     };
     let total = PROMPT + MAX_BATCH;
     let (ch, vd, nv) = (shape.channels(), shape.value_dim(), shape.n_v_heads);
