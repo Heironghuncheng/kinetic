@@ -30,6 +30,7 @@ mod layer;
 mod mamba2;
 mod mtp;
 mod network;
+mod ngram;
 mod pass;
 mod per_layer;
 #[cfg(test)]
@@ -37,8 +38,10 @@ mod pieces;
 mod relative;
 mod scratch;
 mod short_conv;
+mod sparse;
 mod split;
 mod staging;
+mod streams;
 mod target;
 
 use std::cell::{Cell, RefCell};
@@ -66,6 +69,7 @@ use pass::{PassRows, PASS_ROWS};
 use per_layer::{CudaLayerInput, CudaPerLayer};
 use scratch::{Scratch, Spare, Work};
 use staging::Staging;
+use streams::CudaStreams;
 
 pub use experts::{Plan, PoolPlan, Stats};
 pub use host::CudaRunner;
@@ -180,6 +184,22 @@ impl Gpu {
         DeviceMatrix::upload(&self.ctx, &wide)
     }
 
+    /// Uploads `m`, as F32 when no GEMV kernel reads its type: for small
+    /// matrices whose products must keep the host's values, as BF16 ones
+    /// do in F32.
+    fn exact_matrix(&self, m: &kinetic_quant::Matrix) -> kinetic_cuda::Result<DeviceMatrix> {
+        if DeviceMatrix::reads(m.ty) {
+            return DeviceMatrix::upload(&self.ctx, m);
+        }
+        let mut values = vec![0.0f32; m.rows * m.cols];
+        kinetic_quant::dequantize(m.ty, m.data, &mut values)
+            .map_err(|_| kinetic_cuda::Error::Unsupported(m.ty))?;
+        let bytes: Vec<u8> = values.iter().flat_map(|v| v.to_le_bytes()).collect();
+        let wide =
+            kinetic_quant::Matrix::new(kinetic_quant::TensorType::F32, &bytes, m.rows, m.cols);
+        DeviceMatrix::upload(&self.ctx, &wide)
+    }
+
     fn vector(&self, v: &[f32]) -> kinetic_cuda::Result<DeviceBuffer<f32>> {
         DeviceBuffer::from_slice(&self.ctx, v)
     }
@@ -215,6 +235,8 @@ pub struct CudaModel<'m> {
     layers: Vec<CudaLayer>,
     /// Runs `layers` in a model whose layers do not run one after another.
     network: Option<CudaNetwork>,
+    /// Runs `layers` in a model whose residual is kept as several streams.
+    streams: Option<CudaStreams>,
     /// The layers after `layers`, on further devices in turn.
     shards: Vec<Shard>,
     per_layer: Option<CudaPerLayer>,
@@ -334,11 +356,6 @@ impl<'m> CudaModel<'m> {
         context: usize,
         placement: Placement,
     ) -> Result<CudaModel<'m>, LoadError> {
-        if model.streams.is_some() {
-            return Err(LoadError(
-                "a residual of several streams does not run on CUDA yet".into(),
-            ));
-        }
         let count = Device::count().map_err(cuda_error)?;
         let device = |d: usize| -> Result<Gpu, LoadError> {
             if d >= count {
@@ -412,6 +429,7 @@ impl<'m> CudaModel<'m> {
             .fold(batch_rows(&gpu.kernels, context, prefill), usize::min);
         let mut shard_layers = Vec::new();
         let mut network = None;
+        let mut streams = None;
         let (embd, front, layers) = match moes {
             Some(_) => {
                 let layers = match &model.network {
@@ -422,6 +440,9 @@ impl<'m> CudaModel<'m> {
                     }
                     None => upload_experts_layers(&gpu, model)?,
                 };
+                if let Some(s) = &model.streams {
+                    streams = Some(CudaStreams::upload(&gpu, model, s)?);
+                }
                 // A tied head or a prediction block reads the table.
                 let device = tied
                     || model
@@ -495,6 +516,7 @@ impl<'m> CudaModel<'m> {
             folded: model.folded,
             layers,
             network,
+            streams,
             shards,
             per_layer,
             rows,
@@ -665,7 +687,8 @@ impl<'m> CudaModel<'m> {
         };
         let per_layer = self.per_layer.as_ref().map_or(0, CudaPerLayer::size_bytes);
         let network = self.network.as_ref().map_or(0, CudaNetwork::size_bytes);
-        embd + output + layers + mtp + per_layer + network
+        let streams = self.streams.as_ref().map_or(0, CudaStreams::size_bytes);
+        embd + output + layers + mtp + per_layer + network + streams
     }
 
     /// Free and total device memory in bytes.
@@ -722,6 +745,9 @@ impl<'m> CudaModel<'m> {
         )?;
         if let Some(net) = &self.network {
             work.net = Some(net.buffers(&self.gpu, &self.layers, rows)?);
+        }
+        if let Some(s) = &self.streams {
+            work.streams = Some(s.buffers(&self.gpu, rows)?);
         }
         for shard in &self.shards {
             let layers: Vec<&CudaLayer> = shard.layers.iter().collect();
@@ -955,7 +981,7 @@ impl<'m> CudaModel<'m> {
             hidden: vec![0.0; tokens.len() * d],
             logits: Vec::new(),
         };
-        let passes = self.routes_on_host() && self.network.is_none();
+        let passes = self.routes_on_host() && self.network.is_none() && self.streams.is_none();
         if passes && since.is_none() && !all_rows && tokens.len() > MAX_BATCH {
             self.forward_passes(state, tokens, logits, &mut out)?;
             return Ok(out);
@@ -990,6 +1016,7 @@ impl<'m> CudaModel<'m> {
                 && n == 1
                 && head.is_some()
                 && !self.routes_on_host()
+                && self.streams.is_none()
                 && !self.eager
                 && !self.unrecorded.get();
             let embed_on_device = self.front == 0 && matches!(self.embd, Embeddings::Device(_));
@@ -1258,6 +1285,21 @@ impl<'m> CudaModel<'m> {
                 record,
             );
         }
+        if let Some(st) = &self.streams {
+            let offload = self.offload.as_ref().expect("streams models have experts");
+            let tokens = work.batch.tokens().to_vec();
+            let record = work.batch.len() <= MAX_BATCH && !self.eager;
+            return st.queue(
+                &self.gpu,
+                self.host,
+                &self.layers,
+                work,
+                &mut offload.borrow_mut(),
+                &tokens,
+                flow,
+                record,
+            );
+        }
         let n = work.batch.len();
         let s = &mut work.scratch;
         if let Some(p) = &self.per_layer {
@@ -1474,7 +1516,9 @@ fn upload_experts_layers(gpu: &Gpu, model: &Model) -> Result<Vec<CudaLayer>, Loa
                 .experts
                 .as_ref()
                 .map(|moe| {
-                    let next = model.layers.get(i + 1).and_then(|n| n.experts.as_ref());
+                    let next = model.layers[i + 1..]
+                        .iter()
+                        .find_map(|n| n.experts.as_ref());
                     CudaExperts::upload(gpu, moe, next.map(|n| &n.router), l.ffn.is_some())
                 })
                 .transpose()?;
@@ -1579,6 +1623,8 @@ fn routed_experts<'m>(model: &Model<'m>) -> Result<Option<Vec<Moe<'m>>>, LoadErr
         .collect();
     match moes.len() {
         0 => Ok(None),
+        // the input layers in a model with streams have no feed-forward
+        _ if model.streams.is_some() => Ok(Some(moes)),
         n if model.layers[model.layers.len() - n..]
             .iter()
             .all(|l| l.experts.is_some()) =>

@@ -8,10 +8,12 @@ use super::delta_net::CudaDeltaNet;
 use super::experts::{CudaExperts, ExpertWork, Offload};
 use super::ffn::CudaFfn;
 use super::mamba2::CudaMamba2;
+use super::ngram::{CudaNgram, NgramState};
 use super::per_layer::CudaLayerInput;
 use super::relative::{CudaRelative, RelState};
 use super::scratch::{Needs, Scratch};
 use super::short_conv::CudaShortConv;
+use super::sparse::{CudaSparse, SparseState};
 use super::{cuda_error, Gpu};
 use crate::blocks::Mixer;
 use crate::model::Layer;
@@ -26,6 +28,10 @@ pub(super) enum CudaMixer {
     Parallel(Vec<CudaMixer>),
     /// Attention by relative distance, run by its network.
     Relative(CudaRelative),
+    /// Attention over the positions an indexer picks.
+    Sparse(CudaSparse),
+    /// Hashed n-gram inputs, run by their model's streams.
+    Ngram(CudaNgram),
 }
 
 pub(super) enum LayerState {
@@ -35,6 +41,8 @@ pub(super) enum LayerState {
     Mamba2(SsmState),
     Parallel(Vec<LayerState>),
     Relative(RelState),
+    Sparse(SparseState),
+    Ngram(NgramState),
 }
 
 impl LayerState {
@@ -46,6 +54,8 @@ impl LayerState {
             LayerState::Mamba2(s) => s.size_bytes(),
             LayerState::Parallel(s) => s.iter().map(LayerState::size_bytes).sum(),
             LayerState::Relative(s) => s.size_bytes(),
+            LayerState::Sparse(s) => s.kv.size_bytes() + s.keys.size_bytes(),
+            LayerState::Ngram(s) => s.size_bytes(),
         }
     }
 }
@@ -67,16 +77,8 @@ impl CudaMixer {
                     "attention by relative distance does not run on CUDA yet".into(),
                 ))
             }
-            Mixer::Sparse(_) => {
-                return Err(LoadError(
-                    "attention over indexed positions does not run on CUDA yet".into(),
-                ))
-            }
-            Mixer::Ngram(_) => {
-                return Err(LoadError(
-                    "hashed n-gram inputs do not run on CUDA yet".into(),
-                ))
-            }
+            Mixer::Sparse(s) => CudaMixer::Sparse(CudaSparse::upload(gpu, s)?),
+            Mixer::Ngram(g) => CudaMixer::Ngram(CudaNgram::upload(gpu, g)?),
         })
     }
 
@@ -89,6 +91,8 @@ impl CudaMixer {
             CudaMixer::Parallel(ms) => ms.iter().map(CudaMixer::size_bytes).sum(),
             CudaMixer::Relative(r) if r.shared => 0,
             CudaMixer::Relative(r) => r.weights.size_bytes(),
+            CudaMixer::Sparse(s) => s.size_bytes(),
+            CudaMixer::Ngram(g) => g.size_bytes(),
         }
     }
 
@@ -111,6 +115,8 @@ impl CudaMixer {
             CudaMixer::Relative(r) => {
                 LayerState::Relative(r.weights.new_state(gpu, capacity, rows)?)
             }
+            CudaMixer::Sparse(s) => LayerState::Sparse(s.new_state(gpu, capacity, rows)?),
+            CudaMixer::Ngram(g) => LayerState::Ngram(g.new_state(gpu, rows)?),
         })
     }
 
@@ -118,6 +124,9 @@ impl CudaMixer {
     pub fn needs(&self, state: &LayerState, rows: usize) -> Vec<Needs> {
         match (self, state) {
             (CudaMixer::Attention(a), LayerState::Attention(c)) => vec![a.needs(c.slots())],
+            (CudaMixer::Sparse(a), LayerState::Sparse(c)) => {
+                vec![a.attention().needs(c.kv.slots())]
+            }
             (CudaMixer::DeltaNet(d), _) => vec![d.needs(rows)],
             (CudaMixer::ShortConv(c), _) => vec![c.needs()],
             (CudaMixer::Mamba2(m), _) => vec![m.needs(rows)],
@@ -126,8 +135,8 @@ impl CudaMixer {
                 .zip(ss)
                 .flat_map(|(m, s)| m.needs(s, rows))
                 .collect(),
-            // its network keeps its buffers
-            (CudaMixer::Relative(_), _) => Vec::new(),
+            // its network or its state keeps its buffers
+            (CudaMixer::Relative(_) | CudaMixer::Ngram(_), _) => Vec::new(),
             _ => unreachable!("state does not belong to this mixer"),
         }
     }
@@ -138,7 +147,7 @@ impl CudaMixer {
     }
 
     /// Reads `s.h` and leaves the output in `s.y`.
-    fn forward(
+    pub fn forward(
         &self,
         gpu: &Gpu,
         s: &mut Scratch,
@@ -166,7 +175,9 @@ impl CudaMixer {
                 }
                 Ok(())
             }
+            (CudaMixer::Sparse(a), LayerState::Sparse(c)) => a.forward(gpu, s, c, batch),
             (CudaMixer::Relative(_), _) => unreachable!("relative attention runs in its network"),
+            (CudaMixer::Ngram(_), _) => unreachable!("n-gram inputs run in their streams"),
             _ => unreachable!("state does not belong to this mixer"),
         }
     }
@@ -180,7 +191,10 @@ impl CudaMixer {
             CudaMixer::DeltaNet(d) => d.needs(1),
             CudaMixer::ShortConv(c) => c.needs(),
             CudaMixer::Mamba2(m) => m.needs(1),
-            CudaMixer::Parallel(_) | CudaMixer::Relative(_) => return None,
+            CudaMixer::Parallel(_)
+            | CudaMixer::Relative(_)
+            | CudaMixer::Sparse(_)
+            | CudaMixer::Ngram(_) => return None,
         };
         Some((needs.proj, needs.width))
     }
@@ -192,9 +206,10 @@ impl CudaMixer {
             CudaMixer::DeltaNet(d) => d.project(gpu, s, n),
             CudaMixer::ShortConv(c) => c.project(gpu, s, n),
             CudaMixer::Mamba2(m) => m.project(gpu, s, n),
-            CudaMixer::Parallel(_) | CudaMixer::Relative(_) => {
-                unreachable!("parallel and relative mixers run whole")
-            }
+            CudaMixer::Parallel(_)
+            | CudaMixer::Relative(_)
+            | CudaMixer::Sparse(_)
+            | CudaMixer::Ngram(_) => unreachable!("these mixers run whole"),
         }
     }
 
@@ -224,9 +239,10 @@ impl CudaMixer {
             CudaMixer::DeltaNet(d) => d.output(gpu, s, n),
             CudaMixer::ShortConv(c) => c.output(gpu, s, n),
             CudaMixer::Mamba2(m) => m.output(gpu, s, n),
-            CudaMixer::Parallel(_) | CudaMixer::Relative(_) => {
-                unreachable!("parallel and relative mixers run whole")
-            }
+            CudaMixer::Parallel(_)
+            | CudaMixer::Relative(_)
+            | CudaMixer::Sparse(_)
+            | CudaMixer::Ngram(_) => unreachable!("these mixers run whole"),
         }
     }
 
@@ -343,6 +359,15 @@ impl CudaLayer {
             + self.input.as_ref().map_or(0, CudaLayerInput::size_bytes)
             + self.ffn.as_ref().map_or(0, CudaFfn::size_bytes)
             + self.experts.as_ref().map_or(0, CudaExperts::size_bytes)
+    }
+
+    /// Runs the shared expert of a layer with routed experts on `s.h` into
+    /// `s.y`; the routed experts then mix into what `s.y` holds.
+    pub fn shared(&self, gpu: &Gpu, s: &mut Scratch, n: usize) -> kinetic_cuda::Result<()> {
+        match &self.ffn {
+            Some(ffn) => ffn.forward(gpu, s, n),
+            None => Ok(()),
+        }
     }
 
     pub fn ffn_needs(&self) -> Needs {

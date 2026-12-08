@@ -7,7 +7,7 @@ use std::cell::Cell;
 use kinetic_cuda::{HostState, KvCache, Stream};
 
 use super::layer::{CudaMixer, LayerState};
-use super::{CudaModel, CudaState};
+use super::{CudaModel, CudaState, Gpu};
 use crate::blocks::MixerState;
 use crate::device_state::{past_to_ring, ring_to_past, slots_to_window, window_to_slots};
 use crate::model::Mark;
@@ -60,6 +60,22 @@ impl CudaMixer {
                 }
                 out
             }
+            (CudaMixer::Sparse(a), LayerState::Sparse(s)) => {
+                let (k, v) = save_cache(&s.kv, a.attention().window(), pos)?;
+                vec![k, v, s.keys.save(pos)?]
+            }
+            (CudaMixer::Ngram(g), LayerState::Ngram(s)) => {
+                let (channels, window) = g.conv();
+                let past = (0..g.context() - 1).map(|i| {
+                    let p = (pos + i).checked_sub(g.context() - 1);
+                    p.map_or(0.0, |p| (s.tokens[p] + 1) as f32)
+                });
+                let ring = s.ring.save()?;
+                vec![
+                    past.collect(),
+                    ring_to_past(&ring, s.ring.rows(), channels, window, pos),
+                ]
+            }
             _ => unreachable!("state does not belong to this mixer"),
         })
     }
@@ -68,6 +84,7 @@ impl CudaMixer {
     /// gives them, and returns the buffers it did not use.
     fn load<'b>(
         &self,
+        gpu: &Gpu,
         state: &mut LayerState,
         pos: usize,
         bufs: &'b [&'b [f32]],
@@ -105,7 +122,7 @@ impl CudaMixer {
             (CudaMixer::Parallel(ms), LayerState::Parallel(ss)) => {
                 let mut rest = bufs;
                 for (m, s) in ms.iter().zip(ss) {
-                    rest = m.load(s, pos, rest)?;
+                    rest = m.load(gpu, s, pos, rest)?;
                 }
                 Ok(rest)
             }
@@ -116,6 +133,25 @@ impl CudaMixer {
                     conv.load(&ring(conv.ring_rows(), shape, past))?;
                 }
                 Ok(&bufs[6..])
+            }
+            (CudaMixer::Sparse(a), LayerState::Sparse(s)) => {
+                load_cache(&mut s.kv, a.attention().window(), pos, bufs[0], bufs[1])?;
+                s.keys.load(bufs[2])?;
+                a.pool_loaded(gpu, s, pos)?;
+                Ok(&bufs[3..])
+            }
+            (CudaMixer::Ngram(g), LayerState::Ngram(s)) => {
+                let back = g.context() - 1;
+                s.tokens = vec![0; pos];
+                for (i, &t) in bufs[0].iter().enumerate() {
+                    if let (Some(p), true) = ((pos + i).checked_sub(back), t > 0.0) {
+                        s.tokens[p] = t as u32 - 1;
+                    }
+                }
+                let (channels, window) = g.conv();
+                s.ring
+                    .load(&past_to_ring(bufs[1], channels, window, pos, s.ring.rows()))?;
+                Ok(&bufs[2..])
             }
             _ => unreachable!("state does not belong to this mixer"),
         }
@@ -174,6 +210,11 @@ pub(super) fn clear_layer(state: &mut LayerState, stream: &Stream) -> kinetic_cu
         LayerState::Mamba2(s) => s.clear(stream),
         LayerState::Parallel(ss) => ss.iter_mut().try_for_each(|s| clear_layer(s, stream)),
         LayerState::Relative(s) => s.convs.iter_mut().try_for_each(|c| c.clear(stream)),
+        LayerState::Sparse(_) => Ok(()),
+        LayerState::Ngram(s) => {
+            s.tokens.clear();
+            s.ring.clear(stream)
+        }
     }
 }
 
@@ -216,11 +257,11 @@ impl CudaModel<'_> {
         dev.pos = state.pos;
         dev.checkpoint = None;
         dev.work.front = state.layers[..self.front].to_vec();
-        for ((_, layer, ls), hs) in self
+        for ((gpu, layer, ls), hs) in self
             .device_layers(&mut dev.work)
             .zip(&state.layers[self.front..])
         {
-            layer.mixer.load(ls, state.pos, &hs.buffers())?;
+            layer.mixer.load(gpu, ls, state.pos, &hs.buffers())?;
         }
         dev.marks = state.marks.clone();
         Ok(())
@@ -277,9 +318,9 @@ impl CudaModel<'_> {
         }
         let marks = &state.marks;
         let saved = |i: usize| mark.and_then(|m| marks[m].layers[i].as_ref());
-        for (i, (_, layer, ls)) in self.device_layers(&mut state.work).enumerate() {
+        for (i, (gpu, layer, ls)) in self.device_layers(&mut state.work).enumerate() {
             if let Some(s) = saved(self.front + i) {
-                layer.mixer.load(ls, to, &s.buffers())?;
+                layer.mixer.load(gpu, ls, to, &s.buffers())?;
             }
         }
         state.marks.retain(|m| m.pos <= to);

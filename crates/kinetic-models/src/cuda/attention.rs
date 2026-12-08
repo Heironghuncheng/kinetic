@@ -1,6 +1,6 @@
 use kinetic_cuda::{
-    AttentionIo, AttentionParams, AttentionShape, Batch, DeviceBuffer, DeviceMatrix, KvCache,
-    MAX_BATCH,
+    AttentionIo, AttentionParams, AttentionShape, Batch, DeviceBuffer, DeviceMatrix, KeepMask,
+    KvCache, MAX_BATCH,
 };
 
 use super::fold::CudaFolding;
@@ -168,6 +168,18 @@ impl CudaAttention {
         cache: &mut KvCache,
         batch: &Batch,
     ) -> kinetic_cuda::Result<()> {
+        self.mix_keeping(gpu, s, cache, batch, None)
+    }
+
+    /// [`CudaAttention::mix`] over the blocks of positions `keep` marks.
+    pub fn mix_keeping(
+        &self,
+        gpu: &Gpu,
+        s: &mut Scratch,
+        cache: &mut KvCache,
+        batch: &Batch,
+        keep: Option<KeepMask>,
+    ) -> kinetic_cuda::Result<()> {
         let (k, stream) = (&gpu.kernels, &gpu.stream);
         let [q, keys, values, gates] = &mut s.proj;
         let out = by_width(&mut s.mixed, self.shape.n_head * self.shape.head_dim);
@@ -188,6 +200,7 @@ impl CudaAttention {
             head_gate: self.head_gate.as_ref().map(|_| &*gates),
             scratch: &mut s.scratch,
             out: &mut *out,
+            keep,
         };
         k.attention(params, io, cache, batch, stream)
     }

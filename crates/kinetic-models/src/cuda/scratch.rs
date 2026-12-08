@@ -1,9 +1,11 @@
 use kinetic_cuda::{Argmax, Batch, DeviceBuffer, GemvInput, MAX_BATCH};
 
 use super::experts::ExpertWork;
-use super::layer::{CudaLayer, LayerState};
+use super::layer::{CudaLayer, CudaMixer, LayerState};
 use super::network::NetBuffers;
 use super::pass::PassRows;
+use super::sparse::IndexWork;
+use super::streams::StreamBuffers;
 use super::Gpu;
 use crate::blocks::MixerState;
 
@@ -36,6 +38,8 @@ pub(super) struct Scratch {
     /// Per-layer inputs of every layer, and the token rows they start from.
     pub per_layer: DeviceBuffer<f32>,
     pub per_layer_tokens: DeviceBuffer<f32>,
+    /// The indexer's buffers, in a model with sparse attention.
+    pub index: Option<IndexWork>,
 }
 
 /// The input with `width` elements among `inputs`, which has one.
@@ -74,6 +78,8 @@ pub(super) struct Work {
     pub pass: Option<PassRows>,
     /// The buffers of a model whose layers run in a network.
     pub net: Option<NetBuffers>,
+    /// The streams of a model whose residual is kept as several.
+    pub streams: Option<StreamBuffers>,
     /// The states of the layers that run on the host.
     pub front: Vec<MixerState>,
     /// The batch, scratch and layer states of each shard, on its device.
@@ -155,6 +161,13 @@ impl Work {
             .map(|i| i.width())
             .sum();
         let parallel = layers.iter().any(|l| l.mixer.is_parallel());
+        let indexed: Vec<_> = layers
+            .iter()
+            .filter_map(|l| match &l.mixer {
+                CudaMixer::Sparse(s) => Some(*s.shape()),
+                _ => None,
+            })
+            .collect();
         let mut folded_widths = Vec::new();
         if folded {
             for w in mixed.iter().chain(&ffn).chain([&d]) {
@@ -193,11 +206,15 @@ impl Work {
                 greedy: Argmax::new(ctx, MAX_BATCH, vocab)?,
                 per_layer: f32s(rows * per_layer)?,
                 per_layer_tokens: f32s(rows * per_layer)?,
+                index: (!indexed.is_empty())
+                    .then(|| IndexWork::new(gpu, &indexed, capacity, rows))
+                    .transpose()?,
             },
             layers: states,
             experts: None,
             pass: None,
             net: None,
+            streams: None,
             front: Vec::new(),
             shards: Vec::new(),
         })
@@ -232,7 +249,9 @@ impl Work {
         let layers: usize = self.layers.iter().map(LayerState::size_bytes).sum();
         let experts = self.experts.as_ref().map_or(0, ExpertWork::size_bytes)
             + self.pass.as_ref().map_or(0, PassRows::size_bytes)
-            + self.net.as_ref().map_or(0, NetBuffers::size_bytes);
+            + self.net.as_ref().map_or(0, NetBuffers::size_bytes)
+            + self.streams.as_ref().map_or(0, StreamBuffers::size_bytes)
+            + s.index.as_ref().map_or(0, IndexWork::size_bytes);
         4 * (buffers + proj) + inputs + layers + experts
     }
 }
