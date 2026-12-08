@@ -145,6 +145,61 @@ fn tensor_data_matches_offsets() {
     std::fs::remove_dir_all(dir).unwrap();
 }
 
+/// Writes file `no` of a model split in two, holding one F32 tensor `name`
+/// whose values are `fill`.
+fn split_part(dir: &std::path::Path, no: u16, name: &str, fill: f32) -> std::path::PathBuf {
+    let mut metadata = vec![
+        ("split.no".to_string(), Value::U16(no)),
+        ("split.count".to_string(), Value::U16(2)),
+    ];
+    if no == 0 {
+        metadata.insert(
+            0,
+            ("general.architecture".into(), Value::String("llama".into())),
+        );
+        metadata.push(("split.tensors.count".into(), Value::I32(2)));
+    }
+    let tensors = [TensorOut {
+        name: name.into(),
+        dims: vec![4],
+        ty: TensorType::F32,
+    }];
+    let mut bytes = Vec::new();
+    crate::write(&mut bytes, &metadata, &tensors, |_| {
+        Ok([fill; 4].iter().flat_map(|v| v.to_le_bytes()).collect())
+    })
+    .unwrap();
+    let path = dir.join(format!("m-{:05}-of-00002.gguf", no + 1));
+    std::fs::write(&path, bytes).unwrap();
+    path
+}
+
+#[test]
+fn split_models_read_as_one_file() {
+    let dir = std::env::temp_dir().join(format!("kinetic-gguf-split-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let first = split_part(&dir, 0, "a.weight", 1.0);
+    let second = split_part(&dir, 1, "b.weight", 2.0);
+
+    for file in [
+        GgufFile::open(&first).unwrap(),
+        GgufFile::read(&first).unwrap(),
+    ] {
+        assert_eq!(file.header().architecture(), Some("llama"));
+        assert_eq!(file.header().tensors.len(), 2);
+        for (name, v) in [("a.weight", 1.0f32), ("b.weight", 2.0)] {
+            let t = file.header().tensor(name).unwrap();
+            assert_eq!(file.tensor_data(t), [v; 4].map(f32::to_le_bytes).concat());
+        }
+    }
+    let err = GgufFile::open(&second).err().unwrap().to_string();
+    assert!(err.contains("first file"), "{err}");
+
+    std::fs::remove_file(&second).unwrap();
+    assert!(GgufFile::open(&first).is_err());
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
 #[test]
 fn rejects_bad_magic_and_version() {
     assert!(matches!(Gguf::parse(b"GGML\0\0\0\0"), Err(Error::NotGguf)));
