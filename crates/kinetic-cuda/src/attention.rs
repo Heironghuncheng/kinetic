@@ -175,6 +175,17 @@ pub struct AttentionIo<'a> {
     /// [`MAX_BATCH`] tokens use none.
     pub scratch: &'a mut DeviceBuffer<f32>,
     pub out: &'a mut GemvInput,
+    /// The blocks of positions each token attends to; `None` for all.
+    pub keep: Option<KeepMask<'a>>,
+}
+
+/// Per token, one bit for each block of `ratio` positions, `words` words
+/// per token, set for the blocks it attends to.
+#[derive(Clone, Copy)]
+pub struct KeepMask<'a> {
+    pub blocks: &'a DeviceBuffer<u32>,
+    pub ratio: usize,
+    pub words: usize,
 }
 
 /// How a [`KvCache`] stores keys or values.
@@ -397,6 +408,9 @@ struct AttnArgs {
     v_scale: u64,
     grid: u64,
     v_norm: u32,
+    keep: u64,
+    keep_ratio: u32,
+    keep_words: u32,
 }
 
 fn ptr(buf: Option<&DeviceBuffer<f32>>) -> u64 {
@@ -505,6 +519,16 @@ impl Kernels {
             )));
         }
         io.q.check_holds(n * s.q_len(), "attention queries")?;
+        if let Some(keep) = io.keep {
+            let blocks = (batch.pos() + n).div_ceil(keep.ratio.max(1));
+            if keep.ratio == 0 || s.window.is_some() || keep.words * 32 < blocks {
+                return Err(Error::Shape(format!(
+                    "a mask of {} words per token over blocks of {}",
+                    keep.words, keep.ratio
+                )));
+            }
+            keep.blocks.check_holds(n * keep.words, "attention mask")?;
+        }
         if params.store {
             io.k.check_holds(n * kv_dim, "attention keys")?;
             io.v.check_holds(n * kv_dim, "attention values")?;
@@ -573,6 +597,9 @@ impl Kernels {
             v_scale,
             grid: batch.grid_ptr(),
             v_norm: s.v_norm.into(),
+            keep: io.keep.map_or(0, |k| k.blocks.device_ptr()),
+            keep_ratio: io.keep.map_or(1, |k| k.ratio as u32),
+            keep_words: io.keep.map_or(0, |k| k.words as u32),
         };
         let (n, heads) = (n as u32, s.n_head as u32);
         let grid = |grid: [u32; 3], threads: u32| LaunchConfig {
@@ -632,7 +659,8 @@ impl Kernels {
             let chunks = (max_chunks as u32).div_ceil(CHUNK_WARPS).min(CHUNK_BLOCKS);
             // Every key and value is stored; each step of queries attends as
             // a batch of its own would, sharing the scratch.
-            let (q, gate, out, grid_at) = (args.q, args.head_gate, args.out, args.grid);
+            let (q, gate, out, grid_at, keep) =
+                (args.q, args.head_gate, args.out, args.grid, args.keep);
             for first in (0..n as usize).step_by(MAX_BATCH) {
                 let m = (n as usize - first).min(MAX_BATCH) as u32;
                 if first > 0 {
@@ -644,6 +672,9 @@ impl Kernels {
                     args.out = out.skip_inputs(first, width);
                     if grid_at != 0 {
                         args.grid = grid_at + 12 * first as u64;
+                    }
+                    if keep != 0 {
+                        args.keep = keep + 4 * (first * args.keep_words as usize) as u64;
                     }
                 }
                 launch_struct(

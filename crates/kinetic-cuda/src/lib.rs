@@ -67,7 +67,7 @@ mod stream;
 mod vision;
 
 pub use argmax::Argmax;
-pub use attention::{AttentionIo, AttentionParams, AttentionShape, KvCache, KvType};
+pub use attention::{AttentionIo, AttentionParams, AttentionShape, KeepMask, KvCache, KvType};
 pub use batch::Batch;
 pub use context::{peer_access_allowed, Context};
 pub use delta_net::{DeltaIo, DeltaParams, DeltaShape, DeltaState, Flow, HostState};

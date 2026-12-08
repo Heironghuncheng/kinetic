@@ -122,6 +122,7 @@ fn attention_outputs(
                 head_gate: (!shape.interleaved_gate).then_some(&gates),
                 scratch: &mut scratch,
                 out: &mut out,
+                keep: None,
             };
             gpu.kernels
                 .attention(params, io, &mut cache, &batch, &gpu.stream)

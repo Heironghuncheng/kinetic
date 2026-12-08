@@ -135,7 +135,7 @@ __device__ __forceinline__ void attn_tile_impl(const AttnArgs& a, unsigned n, Ti
 #pragma unroll
             for (unsigned j = 0; j < 4; ++j) {
                 const unsigned kp = k0 + 4 * sk + j;
-                const bool visible = kp <= qpos[i] && kp >= qstart[i];
+                const bool visible = kp <= qpos[i] && kp >= qstart[i] && attn_kept(a, min(t0 + 4 * sq + i, n - 1), kp);
                 s[i][j] = visible ? s[i][j] * scale : -CUDART_INF_F;
                 mx = fmaxf(mx, s[i][j]);
             }
@@ -342,7 +342,7 @@ __device__ __forceinline__ void attn_tile_half_impl(const AttnArgs& a, unsigned 
 #pragma unroll
             for (unsigned j = 0; j < 4; ++j) {
                 const unsigned kp = k0 + 4 * sk + j;
-                const bool visible = kp <= qpos[i] && kp >= qstart[i];
+                const bool visible = kp <= qpos[i] && kp >= qstart[i] && attn_kept(a, min(t0 + 4 * sq + i, n - 1), kp);
                 s[i][j] = visible ? s[i][j] * scale : -CUDART_INF_F;
                 mx = fmaxf(mx, s[i][j]);
             }
