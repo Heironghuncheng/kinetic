@@ -35,6 +35,8 @@ use kinetic_gguf::TensorSource;
 pub use arch::dspark::{Dspark, DsparkState};
 pub use arch::rope::{RopeScaling, ScalingKind};
 use arch::{Basics, Body, Stack};
+#[cfg(feature = "trace")]
+pub use blocks::trace;
 pub use convoy::Seat;
 pub use embed::{Embedder, Pooling};
 use folds::Folds;

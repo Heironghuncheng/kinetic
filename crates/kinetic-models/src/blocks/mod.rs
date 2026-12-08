@@ -24,6 +24,8 @@ pub use folding::Folding;
 pub use mamba2::{Mamba2, Mamba2State};
 #[cfg(all(test, feature = "cuda"))]
 pub(crate) use moe::scale_offsets;
+#[cfg(feature = "trace")]
+pub use moe::trace;
 #[cfg(any(feature = "cuda", feature = "vulkan"))]
 pub(crate) use moe::Job;
 #[cfg(feature = "cuda")]

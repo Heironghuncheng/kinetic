@@ -2,6 +2,8 @@
 //! token from many, and their outputs are mixed by the router's weights.
 
 mod kernels;
+#[cfg(feature = "trace")]
+pub mod trace;
 
 use std::cell::RefCell;
 
@@ -180,14 +182,25 @@ impl Moe<'_> {
         let n_exp = self.n_experts();
         let mut probs = vec![0.0; h.len() / self.router.cols * n_exp];
         matmul(&self.router, h, &mut probs);
-        probs
+        #[cfg(feature = "trace")]
+        if let Some(allowed) = trace::allowed() {
+            for (p, ok) in probs.iter_mut().zip(allowed.iter().cycle()) {
+                if !ok {
+                    *p = f32::NEG_INFINITY;
+                }
+            }
+        }
+        let picks: Vec<Pick> = probs
             .chunks_exact_mut(n_exp)
             .flat_map(|p| self.gating.pick(p, self.n_used))
             .map(|p| Pick {
                 weight: p.weight * self.weight_scale,
                 ..p
             })
-            .collect()
+            .collect();
+        #[cfg(feature = "trace")]
+        trace::record(h.len() / self.router.cols, &picks);
+        picks
     }
 
     /// [`Moe::forward`] in a layer whose input is `x` and whose normalized

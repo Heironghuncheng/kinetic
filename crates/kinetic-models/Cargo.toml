@@ -9,6 +9,8 @@ license.workspace = true
 [features]
 cuda = ["dep:kinetic-cuda"]
 vulkan = ["dep:kinetic-vulkan"]
+# Records router choices for experiments; see examples/expert_trace.rs.
+trace = []
 
 [dependencies]
 half.workspace = true
@@ -46,6 +48,10 @@ required-features = ["vulkan"]
 [[example]]
 name = "vulkan_bench"
 required-features = ["vulkan"]
+
+[[example]]
+name = "expert_trace"
+required-features = ["trace"]
 
 [[example]]
 name = "flywheel"
