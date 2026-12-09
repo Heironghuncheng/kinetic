@@ -20,26 +20,42 @@ pub(super) const PREFETCH_STAGING: usize = 16;
 /// the cache keeps experts used more often.
 pub(super) const TRANSIT_SLOTS: usize = 128;
 
-/// Seconds per byte of expert weights for the host to run an expert, and to
-/// copy one to the device, measured at load time, and how much slower the
-/// host has lately been than that.
+/// Seconds per byte of expert weights for the host to run an expert, to
+/// stage one in pinned memory and to copy one to the device, measured at
+/// load time, and how much slower the host has lately been than that.
 #[derive(Clone, Copy, Debug, Default)]
 pub(super) struct Costs {
     host: f64,
     host_per_token: f64,
+    stage: f64,
     copy: f64,
     /// Other programs taking the processor make the host slower than it
     /// measured, and the few experts of one token run slower than the
     /// many it measured; the device then takes more of them.
     slowdown: f64,
+    /// The same for staging, which also pays for the first touch of pages
+    /// of the file.
+    stage_slowdown: f64,
 }
 
-/// Weight of the latest layer in [`Costs::slowdown`].
+/// Weight of the latest layer in a slowdown.
 const SLOWDOWN_WEIGHT: f64 = 0.3;
 
-/// How far a layer whose experts all ran on the device moves the slowdown
-/// back towards 1, so that the host is tried again.
+/// How far a layer that gave a slowdown no work moves it back towards 1, so
+/// that the work is tried again.
 const SLOWDOWN_RELAX: f64 = 0.02;
+
+/// `slowdown` after work it put at `expected` seconds took `seconds`, or,
+/// with no work, relaxed.
+fn observe(slowdown: f64, expected: f64, seconds: f64) -> f64 {
+    let next = if expected > 0.0 {
+        let sample = seconds * slowdown / expected;
+        (1.0 - SLOWDOWN_WEIGHT) * slowdown + SLOWDOWN_WEIGHT * sample
+    } else {
+        slowdown - SLOWDOWN_RELAX * (slowdown - 1.0)
+    };
+    next.clamp(0.5, 100.0)
+}
 
 impl Costs {
     pub fn host(&self, bytes: usize, tokens: usize) -> f64 {
@@ -50,20 +66,26 @@ impl Costs {
         bytes as f64 * (self.host + (tokens - 1) as f64 * self.host_per_token)
     }
 
+    /// Host time to stage an expert for its copy.
+    pub fn stage(&self, bytes: usize) -> f64 {
+        self.stage_slowdown * bytes as f64 * self.stage
+    }
+
+    /// Copy engine time to bring a staged expert over.
     pub fn copy(&self, bytes: usize) -> f64 {
         bytes as f64 * self.copy
     }
 
-    /// Folds in that the host took `seconds` for work that [`Costs::host`]
-    /// put at `expected`, or, with no work, relaxes the slowdown.
+    /// Folds in that the host took `seconds` for experts that
+    /// [`Costs::host`] put at `expected`.
     pub fn observe_host(&mut self, expected: f64, seconds: f64) {
-        self.slowdown = if expected > 0.0 {
-            let sample = seconds * self.slowdown / expected;
-            (1.0 - SLOWDOWN_WEIGHT) * self.slowdown + SLOWDOWN_WEIGHT * sample
-        } else {
-            self.slowdown - SLOWDOWN_RELAX * (self.slowdown - 1.0)
-        };
-        self.slowdown = self.slowdown.clamp(0.5, 100.0);
+        self.slowdown = observe(self.slowdown, expected, seconds);
+    }
+
+    /// Folds in that staging took `seconds` for experts that
+    /// [`Costs::stage`] put at `expected`.
+    pub fn observe_stage(&mut self, expected: f64, seconds: f64) {
+        self.stage_slowdown = observe(self.stage_slowdown, expected, seconds);
     }
 }
 
@@ -203,7 +225,7 @@ impl<'m> Offload<'m> {
             let none = |_: usize, _: usize| 0;
             let loads: Vec<(usize, Place)> = (0..n_exp)
                 .map(|e| {
-                    let slot = self.cache.admit(l, e, none, 0, false);
+                    let slot = self.cache.admit(l, e, none, false);
                     (e, Place::Device(slot.expect("a slot for every expert")))
                 })
                 .collect();
@@ -302,11 +324,23 @@ impl<'m> Offload<'m> {
         for _ in 0..3 {
             copy = copy.min(time_copy()?);
         }
+        let mut time_stage = || {
+            let start = Instant::now();
+            let region = self.staging.region;
+            for e in 0..slots {
+                let dst = &mut self.staging.demand.as_mut_slice()[e * region..];
+                super::form::stage_spread(&self.moes[0], e, dst);
+            }
+            start.elapsed().as_secs_f64() / (slots.max(1) as f64 * bytes)
+        };
+        let stage = best(&mut time_stage);
         Ok(Costs {
             host,
             host_per_token,
+            stage,
             copy,
             slowdown: 1.0,
+            stage_slowdown: 1.0,
         })
     }
 }
