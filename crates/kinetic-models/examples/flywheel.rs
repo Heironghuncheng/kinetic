@@ -41,7 +41,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         ids.len(),
         ids.len() as f64 / prefill
     );
-    report(&gpu);
+    report(&gpu, prefill);
 
     let mut out = vec![greedy[0]];
     let start = Instant::now();
@@ -55,7 +55,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         n - 1,
         (n - 1) as f64 / decode
     );
-    report(&gpu);
+    report(&gpu, decode);
     println!(
         "generated: {}",
         out.iter().map(u32::to_string).collect::<Vec<_>>().join(",")
@@ -63,15 +63,24 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     Ok(())
 }
 
-fn report(gpu: &CudaModel) {
+/// What the expert cache did over a phase that took `seconds`.
+fn report(gpu: &CudaModel, seconds: f64) {
     if let Some(stats) = gpu.stats() {
         println!("{stats}");
-        let per_token = |s: f64| 1e3 * s / stats.tokens.max(1) as f64;
+        let tokens = stats.tokens.max(1) as f64;
+        let per_token = |s: f64| 1e3 * s / tokens;
+        let timed = stats.wait_seconds + stats.host_seconds + stats.load_seconds;
         println!(
-            "per token: {:.1} ms waiting for the device's routing, {:.1} ms running experts on the host, {:.1} ms staging copies",
+            "per token: {:.1} ms in all: {:.1} ms waiting for the device's routing, \
+             {:.1} ms running {:.1} experts on the host, {:.1} ms staging {:.1} copies, \
+             {:.1} ms else",
+            per_token(seconds),
             per_token(stats.wait_seconds),
             per_token(stats.host_seconds),
+            stats.host_experts as f64 / tokens,
             per_token(stats.load_seconds),
+            stats.loaded as f64 / tokens,
+            per_token(seconds - timed),
         );
     }
     gpu.reset_stats();
