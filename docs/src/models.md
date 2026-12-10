@@ -61,8 +61,8 @@ The names are the GGUF `general.architecture` values.
 
 With `--device auto`, a model that cannot run on the GPU runs on the CPU and
 Kinetic prints why. Through Vulkan (`--device vulkan`), `llama`, `qwen2`,
-`qwen3`, `lfm3` and `qwen35` models run today, and mixture-of-experts models
-such as Inkling 2; see [Devices](devices.md#vulkan).
+`qwen3`, `lfm3`, `qwen35` and Phi-3 Mini 4K models run today, and mixture-of-experts
+models such as Inkling 2; see [Devices](devices.md#vulkan).
 
 ### Embedding and ranking models
 

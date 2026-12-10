@@ -95,9 +95,10 @@ pub struct Kernels {
     pub(crate) delta_conv: Rc<Kernel>,
     pub(crate) delta_rule: Rc<Kernel>,
     pub(crate) gated_norm: Rc<Kernel>,
-    pub(crate) attend_64: Rc<Kernel>,
-    pub(crate) attend_128: Rc<Kernel>,
-    pub(crate) attend_256: Rc<Kernel>,
+    attend_64: Rc<Kernel>,
+    attend_96: Rc<Kernel>,
+    attend_128: Rc<Kernel>,
+    attend_256: Rc<Kernel>,
     read_sum: Rc<Kernel>,
     /// The batch words of a pass of one token, for GEMVs outside a model.
     pub(crate) single: DeviceBuffer<u32>,
@@ -202,11 +203,22 @@ impl Kernels {
             delta_rule: Kernel::new(device, "delta_rule", spirv!("delta_rule"), 4, 7)?,
             gated_norm: Kernel::new(device, "gated_norm", spirv!("gated_norm"), 7, 5)?,
             attend_64: attend("attend_64", spirv!("attend_64"))?,
+            attend_96: attend("attend_96", spirv!("attend_96"))?,
             attend_128: attend("attend_128", spirv!("attend_128"))?,
             attend_256: attend("attend_256", spirv!("attend_256"))?,
             read_sum: Kernel::new(device, "read_sum", spirv!("read_sum"), 2, 1)?,
             single: DeviceBuffer::from_slice(device, &[1, 0, 0, 1])?,
         })
+    }
+
+    pub(crate) fn attend(&self, head_dim: usize) -> &Rc<Kernel> {
+        match head_dim {
+            64 => &self.attend_64,
+            96 => &self.attend_96,
+            128 => &self.attend_128,
+            256 => &self.attend_256,
+            _ => unreachable!("attention head width was checked"),
+        }
     }
 
     /// Whether prompt passes run their products on the matrix units, in

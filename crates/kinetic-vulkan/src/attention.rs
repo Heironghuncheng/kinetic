@@ -26,7 +26,7 @@ pub enum AttentionGate {
 pub struct AttentionShape {
     pub n_head: usize,
     pub n_head_kv: usize,
-    /// 64, 128 or 256.
+    /// 64, 96, 128 or 256.
     pub head_dim: usize,
     /// Leading values of each head that rotate.
     pub rope_dims: usize,
@@ -75,7 +75,7 @@ impl AttentionShape {
     }
 
     pub(crate) fn check(&self) -> Result<()> {
-        let fits = matches!(self.head_dim, 64 | 128 | 256)
+        let fits = matches!(self.head_dim, 64 | 96 | 128 | 256)
             && self.n_head_kv > 0
             && self.n_head.is_multiple_of(self.n_head_kv)
             && self.rope_dims.is_multiple_of(2)
@@ -226,11 +226,6 @@ impl Kernels {
             AttentionGate::PerValue => 1,
             AttentionGate::PerHead => 2,
         };
-        let attend = match hd {
-            64 => &self.attend_64,
-            128 => &self.attend_128,
-            _ => &self.attend_256,
-        };
         let batch_words = batch.device().allocation();
         let [ox, oq, od] = out.outputs();
         // SAFETY: rope.wgsl takes the batch, qkv, consts and both caches at
@@ -269,7 +264,7 @@ impl Kernels {
                 [(shape.n_head + 2 * shape.n_head_kv) as u32, rows as u32, 1],
             );
             commands.dispatch(
-                attend,
+                self.attend(hd),
                 &[
                     batch_words,
                     qkv.allocation(),

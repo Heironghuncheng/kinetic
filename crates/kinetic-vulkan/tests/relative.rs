@@ -84,13 +84,15 @@ fn clip(x: &mut [f64], s: &[f32], most: f64, tau: f64) {
 
 #[test]
 fn relative_attention_matches_the_reference() {
-    for window in [None, Some(2)] {
-        check_relative(window);
+    for hd in [64, 96] {
+        for window in [None, Some(2)] {
+            check_relative(hd, window);
+        }
     }
 }
 
-fn check_relative(window: Option<usize>) {
-    let (nh, kv, hd, n_rel, extent, tokens) = (2, 1, 64, 2, 3, 4);
+fn check_relative(hd: usize, window: Option<usize>) {
+    let (nh, kv, n_rel, extent, tokens) = (2, 1, 2, 3, 4);
     let (gate_at, rel_at) = (nh * hd, 2 * nh * hd);
     let sink_at = rel_at + nh * n_rel;
     let (k_at, v_at) = (sink_at + nh, sink_at + nh + kv * hd);
@@ -126,6 +128,7 @@ fn check_relative(window: Option<usize>) {
         .map(|v| v + 1.0)
         .collect();
     let rel_bias = values(extent * n_rel, 3, 1.0);
+    let key_scale = vec![1.0; hd];
     for gpu in gpus() {
         let dev = &gpu.device;
         let device_qkv = DeviceBuffer::from_slice(dev, &qkv).unwrap();
@@ -167,7 +170,7 @@ fn check_relative(window: Option<usize>) {
         let mut vals = Vec::new();
         for t in 0..tokens {
             let mut k = row(t, k_at, hd);
-            clip(&mut k, &[1.0; 64], 1.5, 1.0);
+            clip(&mut k, &key_scale, 1.5, 1.0);
             let mut v = row(t, v_at, hd);
             let ms = v.iter().map(|x| x * x).sum::<f64>() / hd as f64;
             v.iter_mut().for_each(|x| *x /= (ms + 1e-6).sqrt());
@@ -199,7 +202,7 @@ fn check_relative(window: Option<usize>) {
                 clip(&mut q, &scales[h * hd..][..hd], 1.5, tau);
                 let mut r = row(t, rel_at + h * n_rel, n_rel);
                 clip(&mut r, &scales[nh * hd + h * n_rel..][..n_rel], 0.8, tau);
-                let what = format!("{window:?} token {t} head {h}");
+                let what = format!("width {hd}, window {window:?}, token {t}, head {h}");
                 close(
                     &format!("{what} queries"),
                     &readied[t * stride + h * hd..][..hd],

@@ -58,17 +58,10 @@ const KERNELS: &[(&str, &str, &[&str])] = &[
     ("delta_conv", "", &["delta_conv"]),
     ("delta_rule", "", &["delta_rule"]),
     ("gated_norm", "", &["gated_norm", "put_q8"]),
-    ("attend_64", "const PAIRS: u32 = 1u;", &["attend", "put_q8"]),
-    (
-        "attend_128",
-        "const PAIRS: u32 = 2u;",
-        &["attend", "put_q8"],
-    ),
-    (
-        "attend_256",
-        "const PAIRS: u32 = 4u;",
-        &["attend", "put_q8"],
-    ),
+    ("attend_64", "const HD: u32 = 64u;", &["attend", "put_q8"]),
+    ("attend_96", "const HD: u32 = 96u;", &["attend", "put_q8"]),
+    ("attend_128", "const HD: u32 = 128u;", &["attend", "put_q8"]),
+    ("attend_256", "const HD: u32 = 256u;", &["attend", "put_q8"]),
 ];
 
 /// Kernels on the matrix units, for devices with cooperative f16 matrices
