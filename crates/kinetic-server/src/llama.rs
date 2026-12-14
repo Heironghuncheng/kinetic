@@ -241,6 +241,7 @@ fn completion(
         let c = engine
             .complete(&prompt, &request, &mut |_, _| true)
             .map_err(invalid)?;
+        engine.finished().record("completion", &c);
         return send_json(out, &last(engine, &text, &request, false, &c, &c.content));
     }
     let evaluated = engine.tokenizer().encode(&text, true).len();
@@ -259,6 +260,7 @@ fn completion(
                 }))
         })
         .map_err(invalid)?;
+    engine.finished().record("completion", &c);
     events.send(&last(engine, &text, &request, true, &c, ""));
     Ok(())
 }

@@ -13,8 +13,9 @@ use kinetic_vision::VisionEncoder;
 use serde_json::{Map, Value};
 
 use crate::backend::{Backend, Job, PromptImage, Timings};
+use crate::console::{layout, Requests};
 use crate::logprobs::TextLogprobs;
-use crate::metrics::{Load, Slot, Stats};
+use crate::metrics::{Live, Load, Slot, Stats};
 use crate::model_info::ModelInfo;
 use crate::receipt::Receipts;
 use crate::template::ChatTemplate;
@@ -164,6 +165,10 @@ pub struct Engine<'a> {
     drafts: AtomicU64,
     zero_wait: bool,
     receipts: Option<Receipts>,
+    /// The layers and tensors and where the backend put them, when it says.
+    layout: Option<Value>,
+    device: Option<String>,
+    finished: Requests,
 }
 
 struct Vision<'a> {
@@ -210,6 +215,7 @@ impl<'a> Engine<'a> {
             }
         }
 
+        let layout = layout(gguf, |tensor| backend.place(tensor));
         Ok(Engine {
             name: name.into(),
             tokenizer,
@@ -230,7 +236,37 @@ impl<'a> Engine<'a> {
             drafts: AtomicU64::new(0),
             zero_wait: true,
             receipts: None,
+            layout,
+            device: None,
+            finished: Requests::default(),
         })
+    }
+
+    /// Names the device the model runs on, as the console shows it.
+    pub fn with_device(mut self, device: impl Into<String>) -> Self {
+        self.device = Some(device.into());
+        self
+    }
+
+    /// The device the model runs on, if named.
+    pub fn device(&self) -> Option<&str> {
+        self.device.as_deref()
+    }
+
+    /// The model's layers and tensors and where each one lives, when the
+    /// backend says where it put them.
+    pub(crate) fn layout(&self) -> Option<&Value> {
+        self.layout.as_ref()
+    }
+
+    /// Current speeds and counts since start.
+    pub(crate) fn live(&self) -> Live {
+        self.stats.live(std::time::Instant::now())
+    }
+
+    /// The last requests finished.
+    pub(crate) fn finished(&self) -> &Requests {
+        &self.finished
     }
 
     /// Lets requests ask for receipts, made with `receipts`.
@@ -646,8 +682,7 @@ impl<'a> Engine<'a> {
             self.stats
                 .start(slot, request, prompt.text.clone(), max_tokens);
             let timings = backend.generate(&ids, &job, &mut |tokens| {
-                self.stats
-                    .update(slot, |s| s.decoded = generated + tokens.len());
+                self.stats.emitted(slot, generated + tokens.len());
                 for &t in tokens {
                     generated += 1;
                     output_ids.push(t);

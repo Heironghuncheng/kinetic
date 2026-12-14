@@ -11,6 +11,13 @@ the rules in [Versioning](https://veloresearch.github.io/kinetic/versioning.html
 - Microsoft Phi-3 Mini 4K Instruct (`phi3`) on the CPU, tested with
   Microsoft's Q4_K_M GGUF. The 128K variant is not supported.
 
+### Server
+
+- A console at `/console/` in `kinetic serve`: the model's layers and where
+  their weights live, prompt and output speed, the last requests and a chat,
+  with its data at `/console/model`, `/console/stats` and
+  `/console/requests`.
+
 ### Fixed
 
 - Gemma 3 models from Ollama now load when their GGUF headers omit the

@@ -10,6 +10,7 @@
 mod api;
 mod backend;
 mod base64;
+mod console;
 mod constrained;
 mod cpu;
 #[cfg(feature = "cuda")]
@@ -35,6 +36,7 @@ mod tool_grammar;
 mod vulkan;
 
 pub use backend::{Backend, Job, PromptImage, Timings};
+pub use console::Place;
 pub use cpu::CpuBackend;
 #[cfg(feature = "cuda")]
 pub use cuda::CudaBackend;

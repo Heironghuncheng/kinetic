@@ -6,7 +6,7 @@ use kinetic_grammar::{Grammar, Vocabulary};
 use kinetic_models::Input;
 use kinetic_vision::Embeddings;
 
-use crate::{Logprobs, Sampling};
+use crate::{Logprobs, Place, Sampling};
 
 /// One generation request, in tokens.
 pub struct Job<'j> {
@@ -71,6 +71,11 @@ pub trait Backend: Send {
         job: &Job,
         emit: &mut dyn FnMut(&[u32]) -> bool,
     ) -> Timings;
+
+    /// Where this backend keeps the weight called `tensor`, if it says.
+    fn place(&self, _tensor: &str) -> Option<Place> {
+        None
+    }
 
     /// How many leading tokens of `prompt` this backend has run already and
     /// would not run again. Of several free backends, a request goes to

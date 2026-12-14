@@ -773,6 +773,7 @@ fn run(cli: Cli) -> Result<()> {
                 |engine, device, technologies| {
                     let listener = listen(engine.name(), device)?;
                     eprintln!("Speed technologies {technologies}");
+                    eprintln!("Console at http://{}/console/", listener.local_addr()?);
                     kinetic_server::serve_with(engine, listener, &options);
                     Ok(())
                 },
@@ -980,7 +981,8 @@ fn with_engine(
     let receipts = receipt::receipts(path, kind, &device, matrix, runtime, context)?;
     let mut engine = Engine::new(name, file.source().header(), first, context)?
         .with_backends(backends)
-        .with_receipts(receipts);
+        .with_receipts(receipts)
+        .with_device(&device);
     if runtime.is_off(Tech::ZeroWait) {
         engine = engine.without_zero_wait();
     }

@@ -208,6 +208,7 @@ fn generate(engine: &Engine, req: Generate, out: &mut impl Write) -> Result<(), 
     };
     run(
         engine,
+        "ollama generate",
         &prompt,
         &req.shared,
         out,
@@ -237,6 +238,7 @@ fn chat(engine: &Engine, req: Chat, out: &mut impl Write) -> Result<(), ApiError
     let prompt = chat_prompt(engine, &req.messages, &req.tools, &req.shared)?;
     run(
         engine,
+        "ollama chat",
         &prompt,
         &req.shared,
         out,
@@ -282,6 +284,7 @@ type Last<'a> = dyn Fn(&Completion, bool) -> Map<String, Value> + 'a;
 /// and ends with the statistics.
 fn run(
     engine: &Engine,
+    endpoint: &'static str,
     prompt: &Prompt,
     shared: &Shared,
     out: &mut impl Write,
@@ -295,12 +298,14 @@ fn run(
         let c = engine
             .complete(prompt, &request, &mut |_, _| true)
             .map_err(invalid)?;
+        engine.finished().record(endpoint, &c);
         return send_json(out, &response::done(last(&c, false), &c, start.elapsed()));
     }
     let mut lines = Lines::new(out);
     let c = engine
         .complete(prompt, &request, &mut |part, _| lines.send(&piece(part)))
         .map_err(invalid)?;
+    engine.finished().record(endpoint, &c);
     if !c.tool_calls.is_empty() {
         let message = response::message("", "", &c.tool_calls);
         lines.send(&response::chat_piece(engine.name(), message));
