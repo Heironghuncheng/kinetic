@@ -6,7 +6,8 @@
 //! verification and draft tokens rejected. A name ending in `+free` verifies
 //! every draft whole, whatever it costs, which shows what the cost rule
 //! leaves on the table. One decoder serves a workload's prompts in turn, as
-//! a server's does.
+//! a server's does. Plain decoding runs again after the drafters, since a
+//! model whose experts are cached gets faster as it runs.
 //!
 //! cargo run --release -p kinetic-models --example rad1 -- model.gguf [cpu|gpu] [n] [drafters] [temperature] [workloads]
 //!
@@ -193,6 +194,13 @@ fn run<M: Predictor>(
                 .collect();
             println!("{:>12}  step cost by rows: {}", "", ratios.join(" "));
         }
+        let again: Vec<Run> = prompts
+            .iter()
+            .enumerate()
+            .map(|(i, p)| generate(i, p, None))
+            .collect();
+        let (tokens, _, seconds) = total(&again);
+        println!("plain again {:.2} tok/s", tokens as f64 / seconds);
     }
 }
 
