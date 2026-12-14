@@ -5,9 +5,12 @@
 //! ask for one, drafters with nothing to propose, draft tokens cut before
 //! verification and draft tokens rejected. A name ending in `+free` verifies
 //! every draft whole, whatever it costs, which shows what the cost rule
-//! leaves on the table. One decoder serves a workload's prompts in turn, as
-//! a server's does. Plain decoding runs again after the drafters, since a
-//! model whose experts are cached gets faster as it runs.
+//! leaves on the table; one ending in `+offload` prices passes as on a
+//! model whose experts mostly live on the host, half a pass a row, and
+//! prints the speed that would give, free of the noise of timing. One
+//! decoder serves a workload's prompts in turn, as a server's does. Plain
+//! decoding runs again after the drafters, since a model whose experts are
+//! cached gets faster as it runs.
 //!
 //! cargo run --release -p kinetic-models --example rad1 -- model.gguf [cpu|gpu] [n] [drafters] [temperature] [workloads]
 //!
@@ -186,6 +189,10 @@ fn run<M: Predictor>(
                 seconds / fast,
                 losses(&decoder.tally)
             );
+            if drafter.ends_with("+offload") {
+                let speedup = offload_speedup(&decoder.tally);
+                println!("{:>12}  speedup at offloaded costs {speedup:.2}x", "");
+            }
             let ratios: Vec<String> = decoder
                 .costs
                 .ratios()
@@ -281,9 +288,9 @@ fn decoder<'a, M: Predictor + 'a>(
     model: &M,
     name: &str,
 ) -> Option<Decoder<Box<dyn Drafter<M> + 'a>>> {
-    let (base, free) = match name.strip_suffix("+free") {
-        Some(base) => (base, true),
-        None => (name, false),
+    let (base, verify) = match name.split_once('+') {
+        Some((base, verify)) => (base, Some(verify)),
+        None => (name, None),
     };
     let mut decoder = match base {
         "server" => {
@@ -306,9 +313,32 @@ fn decoder<'a, M: Predictor + 'a>(
         }
         _ => common::decoder(model, base).ok()?,
     };
-    if free {
-        decoder.costs = Costs::fixed(&[1.0]);
-        decoder.max_pause = 0;
+    match verify {
+        Some("free") => {
+            decoder.costs = Costs::fixed(&[1.0]);
+            decoder.max_pause = 0;
+        }
+        Some("offload") => decoder.costs = Costs::fixed(&offload_costs()),
+        Some(_) => return None,
+        None => {}
     }
     Some(decoder)
+}
+
+/// What one more row adds to a pass, in one-row passes, on a model whose
+/// experts mostly live on the host: each row brings experts of its own,
+/// which the host runs.
+const OFFLOAD_ROW: f64 = 0.5;
+
+/// Costs of passes of two rows on at [`OFFLOAD_ROW`] a row.
+fn offload_costs() -> Vec<f32> {
+    (1..128)
+        .map(|r| (1.0 + OFFLOAD_ROW * r as f64) as f32)
+        .collect()
+}
+
+/// Speed over plain decoding of what `t` tallies, had its passes cost what
+/// [`offload_costs`] says.
+fn offload_speedup(t: &Tally) -> f64 {
+    t.tokens as f64 / (t.steps as f64 + OFFLOAD_ROW * t.verified as f64)
 }
