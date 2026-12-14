@@ -16,6 +16,10 @@ the rules in [Versioning](https://veloresearch.github.io/kinetic/versioning.html
 - Gemma 3 models from Ollama now load when their GGUF headers omit the
   normalization epsilon or rotary settings
   ([#45](https://github.com/Veloresearch/kinetic/pull/45)).
+- Qwen3.5 GGUF files that join the delta-rule input projections in
+  `attn_qkv_gate` and `ssm_beta_alpha`, as newer llama.cpp conversions
+  write them, now load instead of failing on a missing `attn_qkv`
+  ([#54](https://github.com/Veloresearch/kinetic/issues/54)).
 
 ## [0.1.1] - 2026-11-27
 

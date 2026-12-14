@@ -72,30 +72,41 @@ pub(crate) fn load<'a>(
             } else {
                 let (key_dim, value_dim) = (n_k_heads * head_k_dim, n_v_heads * head_v_dim);
                 let channels = 2 * key_dim + value_dim;
+                let (inputs, [qkv, z]) = l.fused_or_split(
+                    &t("attn_qkv_gate.weight"),
+                    [&t("attn_qkv.weight"), &t("attn_gate.weight")],
+                    d,
+                    [channels, value_dim],
+                )?;
+                let (_, [beta, alpha]) = l.fused_or_split(
+                    &t("ssm_beta_alpha.weight"),
+                    [&t("ssm_beta.weight"), &t("ssm_alpha.weight")],
+                    d,
+                    [n_v_heads; 2],
+                )?;
+                let out = t("ssm_out.weight");
+                let folded: Vec<(&str, usize)> = inputs
+                    .iter()
+                    .map(|name| (name.as_str(), d))
+                    .chain([(out.as_str(), value_dim)])
+                    .collect();
                 Mixer::DeltaNet(DeltaNet {
-                    qkv: l.matrix(&t("attn_qkv.weight"), d, channels)?,
-                    z: l.matrix(&t("attn_gate.weight"), d, value_dim)?,
-                    beta: l.matrix(&t("ssm_beta.weight"), d, n_v_heads)?,
-                    alpha: l.matrix(&t("ssm_alpha.weight"), d, n_v_heads)?,
+                    qkv,
+                    z,
+                    beta,
+                    alpha,
                     dt_bias: l.vector(&t("ssm_dt.bias"), n_v_heads)?,
                     a: l.vector(&t("ssm_a"), n_v_heads)?,
                     conv: l.vector(&t("ssm_conv1d.weight"), conv_taps * channels)?,
                     conv_taps,
                     norm: l.vector(&t("ssm_norm.weight"), head_v_dim)?,
-                    out: l.matrix(&t("ssm_out.weight"), value_dim, d)?,
+                    out: l.matrix(&out, value_dim, d)?,
                     n_k_heads,
                     n_v_heads,
                     head_k_dim,
                     head_v_dim,
                     eps,
-                    folding: fold(
-                        folds,
-                        &[
-                            (&t("attn_qkv.weight"), d),
-                            (&t("attn_gate.weight"), d),
-                            (&t("ssm_out.weight"), value_dim),
-                        ],
-                    )?,
+                    folding: fold(folds, &folded)?,
                 })
             };
             layer(l, i, mixer, &dims, folds)
@@ -223,4 +234,143 @@ fn layer<'a>(
         residual_scale: None,
         output_scale: None,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use kinetic_gguf::{Gguf, TensorInfo, TensorSource, TensorType, Value};
+
+    use super::*;
+
+    struct Synthetic {
+        header: Gguf,
+        data: Vec<u8>,
+    }
+
+    impl TensorSource for Synthetic {
+        fn header(&self) -> &Gguf {
+            &self.header
+        }
+
+        fn tensor_data(&self, t: &TensorInfo) -> &[u8] {
+            &self.data[t.offset as usize..][..t.size as usize]
+        }
+    }
+
+    /// One folded delta-rule layer of distinct weights, its input
+    /// projections stored each in its own tensor or, as newer llama.cpp
+    /// conversions store them, joined in `attn_qkv_gate` and
+    /// `ssm_beta_alpha`. Both layouts hold the same bytes.
+    fn delta_layer(fused: bool) -> Synthetic {
+        let t = |s: &str| format!("blk.0.{s}.weight");
+        let projections: &[(&str, u64)] = match fused {
+            true => &[("attn_qkv_gate", 24), ("ssm_beta_alpha", 4)],
+            false => &[
+                ("attn_qkv", 16),
+                ("attn_gate", 8),
+                ("ssm_beta", 2),
+                ("ssm_alpha", 2),
+            ],
+        };
+        let mut shapes: Vec<(String, Vec<u64>)> = projections
+            .iter()
+            .map(|&(name, rows)| (t(name), vec![8, rows]))
+            .collect();
+        shapes.extend([
+            ("blk.0.ssm_dt.bias".into(), vec![2]),
+            ("blk.0.ssm_a".into(), vec![2]),
+            (t("ssm_conv1d"), vec![4, 16]),
+            (t("ssm_norm"), vec![4]),
+            (t("ssm_out"), vec![8, 8]),
+            (t("attn_norm"), vec![8]),
+            (t("post_attention_norm"), vec![8]),
+            (t("ffn_gate"), vec![8, 16]),
+            (t("ffn_up"), vec![8, 16]),
+            (t("ffn_down"), vec![16, 8]),
+        ]);
+        let mut offset = 0;
+        let tensors = shapes
+            .into_iter()
+            .map(|(name, dims)| {
+                let size = dims.iter().product::<u64>() * 4;
+                offset += size;
+                TensorInfo {
+                    name,
+                    dims,
+                    ty: TensorType::F32,
+                    offset: offset - size,
+                    size,
+                }
+            })
+            .collect();
+        let data = (0..offset / 4)
+            .flat_map(|i| (i as f32 * 1e-3).to_le_bytes())
+            .collect();
+        let folded = match fused {
+            true => vec![t("attn_qkv_gate"), t("ssm_out")],
+            false => vec![t("attn_qkv"), t("attn_gate"), t("ssm_out")],
+        };
+        let key = |k: &str, v| (format!("qwen35.{k}"), Value::U32(v));
+        let prism = |k: &str, v| (format!("prism.hadamard.{k}"), v);
+        let text = |k: &str, v: &str| prism(k, Value::String(v.into()));
+        let metadata = vec![
+            (
+                "general.architecture".into(),
+                Value::String("qwen35".into()),
+            ),
+            key("block_count", 1),
+            key("full_attention_interval", 2),
+            key("feed_forward_length", 16),
+            key("attention.head_count", 2),
+            key("attention.head_count_kv", 1),
+            key("attention.key_length", 4),
+            key("rope.dimension_count", 4),
+            ("qwen35.rope.freq_base".into(), Value::F32(1e7)),
+            key("ssm.time_step_rank", 2),
+            key("ssm.group_count", 1),
+            key("ssm.state_size", 4),
+            key("ssm.inner_size", 8),
+            key("ssm.conv_kernel", 4),
+            prism("version", Value::U32(1)),
+            text("transform", "normalized-sylvester-walsh-hadamard"),
+            text("axis", "input-last-dimension"),
+            text("sign_mode", "explicit"),
+            prism("block_size", Value::U32(8)),
+            prism("sign_widths", Value::Array(vec![Value::I32(8)])),
+            prism("sign_values", Value::Array(vec![Value::I32(1); 8])),
+            prism(
+                "weight_names",
+                Value::Array(folded.into_iter().map(Value::String).collect()),
+            ),
+        ];
+        Synthetic {
+            header: Gguf {
+                version: 3,
+                alignment: 32,
+                data_offset: 0,
+                metadata,
+                tensors,
+            },
+            data,
+        }
+    }
+
+    #[test]
+    fn fused_projections_load_as_the_separate_ones() {
+        let projections = |f: &Synthetic| {
+            let l = Loader::new(f);
+            let folds = Folds::read(f.header()).unwrap().unwrap();
+            let (mut layers, _) = load(&l, 8, 1e-6, Some(&folds)).unwrap();
+            l.check_all_read(&[]).unwrap();
+            folds.finish().unwrap();
+            let Mixer::DeltaNet(net) = layers.remove(0).mixer else {
+                panic!("expected a delta-rule layer");
+            };
+            assert!(net.folding.is_some());
+            [net.qkv, net.z, net.beta, net.alpha].map(|m| (m.rows, m.cols, m.data.to_vec()))
+        };
+        let separate = projections(&delta_layer(false));
+        assert_eq!(projections(&delta_layer(true)), separate);
+        assert_eq!(separate.map(|m| m.0), [16, 8, 2, 2]);
+    }
 }
