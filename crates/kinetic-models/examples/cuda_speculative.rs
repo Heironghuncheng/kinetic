@@ -37,8 +37,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let eos = tokenizer.eos();
     let stop = |t: u32| Some(t) == eos;
 
-    let mut state = gpu.new_state()?;
-    gpu.run_greedy(&mut state, &ids, false)?;
+    // one state at a time: a model with offloaded experts leaves room for one
+    gpu.run_greedy(&mut gpu.new_state()?, &ids, false)?;
     let mut state = gpu.new_state()?;
     let start = Instant::now();
     gpu.run_greedy(&mut state, &ids, false)?;
@@ -51,8 +51,12 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         prefill * 1e3,
         ids.len() as f64 / prefill
     );
+    drop(state);
 
     if temperature <= 0.0 {
+        // untimed, so that both timed runs find the experts' pages and
+        // their cache on the device as warm
+        plain(&gpu, &mut Greedy, &mut gpu.new_state()?, &ids, n, stop);
         let plain = plain(&gpu, &mut Greedy, &mut gpu.new_state()?, &ids, n, stop);
         let mut decoder = decoder(&gpu, &source)?;
         let fast = speculative(
