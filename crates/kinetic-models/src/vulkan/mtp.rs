@@ -10,7 +10,8 @@ use super::layer::{LayerState, VulkanLayer};
 use super::rope::RopeTables;
 use super::work::Work;
 use super::{Gpu, VulkanModel, MAX_BATCH};
-use crate::model::{embed_into, Mtp};
+use crate::model::embed_into;
+use crate::mtp::Mtp;
 use crate::LoadError;
 
 /// The prediction block on the device; see [`Mtp`]. Its input norms run

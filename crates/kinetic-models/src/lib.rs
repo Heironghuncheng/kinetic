@@ -18,6 +18,7 @@ mod loader;
 pub mod lora;
 pub mod memory;
 mod model;
+mod mtp;
 #[cfg(any(feature = "cuda", feature = "vulkan"))]
 // Vulkan reads less of the bookkeeping than CUDA does.
 #[cfg_attr(not(feature = "cuda"), allow(dead_code))]
@@ -43,7 +44,8 @@ use folds::Folds;
 pub use input::Input;
 use loader::Loader;
 use model::Layer;
-pub use model::{Forward, Model, MtpState, State};
+pub use model::{Forward, Model, State};
+pub use mtp::MtpState;
 
 #[derive(Debug)]
 pub struct LoadError(pub String);

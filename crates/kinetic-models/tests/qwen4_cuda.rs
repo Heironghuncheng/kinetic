@@ -23,6 +23,7 @@ const VOCAB: u64 = 64;
 const LAYERS: usize = 4;
 const PLE_LAYER: usize = 1;
 const ATTENTION: usize = 3;
+const MTP: usize = LAYERS;
 /// Heads as Qwen4's: attention heads of 256 sharing key heads in pairs,
 /// delta-rule value heads reading key heads of 128 in turn.
 const HEADS: u64 = 4;
@@ -49,8 +50,6 @@ const CONTEXT: usize = 128;
 
 fn tensors() -> Vec<(String, Vec<u64>, TensorType)> {
     let w = STREAMS * D;
-    let (key, value) = (K_HEADS * STATE, V_HEADS * STATE);
-    let (ch, z) = (2 * key + value, value);
     let f32 = TensorType::F32;
     let mut t: Vec<(String, Vec<u64>, TensorType)> = vec![
         ("token_embd.weight".into(), vec![D, VOCAB], f32),
@@ -60,71 +59,7 @@ fn tensors() -> Vec<(String, Vec<u64>, TensorType)> {
         ("output_hc_up.weight".into(), vec![RANK, w], f32),
     ];
     for i in 0..LAYERS {
-        let mut add = |name: &str, dims: Vec<u64>, ty: TensorType| {
-            t.push((format!("blk.{i}.{name}"), dims, ty))
-        };
-        for m in ["attn", "ffn"] {
-            add(&format!("hc_{m}_norm.weight"), vec![w], f32);
-            add(
-                &format!("hc_{m}_down_inject.weight"),
-                vec![w, RANK + STREAMS],
-                f32,
-            );
-            add(&format!("hc_{m}_up.weight"), vec![RANK, w], f32);
-        }
-        if i == PLE_LAYER {
-            let e = 2 * PLE_HEADS * PLE_DIM;
-            add("ple_key.weight", vec![e, w], TensorType::BF16);
-            add("ple_value.weight", vec![e, D], TensorType::BF16);
-            add("ple_norm_key.weight", vec![w], f32);
-            add("ple_norm_query.weight", vec![w], f32);
-            add("ple_norm_conv.weight", vec![w], f32);
-            add("ple_conv1d.weight", vec![4, w], f32);
-        }
-        if i == ATTENTION {
-            add("attn_q.weight", vec![D, 2 * HEADS * HEAD], f32);
-            add("attn_k.weight", vec![D, KV_HEADS * HEAD], f32);
-            add("attn_v.weight", vec![D, KV_HEADS * HEAD], f32);
-            add("attn_output.weight", vec![HEADS * HEAD, D], f32);
-            add("attn_q_norm.weight", vec![HEAD], f32);
-            add("attn_k_norm.weight", vec![HEAD], f32);
-            add(
-                "indexer.q_proj.weight",
-                vec![D, 4 * INDEX],
-                TensorType::BF16,
-            );
-            add("indexer.k_proj.weight", vec![D, INDEX], TensorType::BF16);
-            add("indexer.q_norm.weight", vec![INDEX], f32);
-            add("indexer.k_norm.weight", vec![INDEX], f32);
-        } else {
-            add("attn_qkv_gate.weight", vec![D, ch + z], f32);
-            add("ssm_beta_alpha.weight", vec![D, 2 * V_HEADS], f32);
-            add("ssm_conv1d.weight", vec![4, ch], f32);
-            add("ssm_dt.bias", vec![V_HEADS], f32);
-            add("ssm_a", vec![V_HEADS], f32);
-            add("ssm_norm.weight", vec![STATE], f32);
-            add("ssm_out.weight", vec![z, D], f32);
-        }
-        add("ffn_gate_inp.weight", vec![D, EXPERTS], f32);
-        add("ffn_gate_inp_shexp.weight", vec![D], f32);
-        add(
-            "ffn_gate_exps.weight",
-            vec![D, N_FF, EXPERTS],
-            TensorType::Q8_0,
-        );
-        add(
-            "ffn_up_exps.weight",
-            vec![D, N_FF, EXPERTS],
-            TensorType::Q8_0,
-        );
-        add(
-            "ffn_down_exps.weight",
-            vec![N_FF, D, EXPERTS],
-            TensorType::Q8_0,
-        );
-        add("ffn_gate_shexp.weight", vec![D, N_FF], f32);
-        add("ffn_up_shexp.weight", vec![D, N_FF], f32);
-        add("ffn_down_shexp.weight", vec![N_FF, D], f32);
+        layer_tensors(i, &mut t);
     }
     let rows = 2 * PLE_HEADS * 7;
     t.push((
@@ -132,7 +67,89 @@ fn tensors() -> Vec<(String, Vec<u64>, TensorType)> {
         vec![PLE_DIM, rows],
         f32,
     ));
+    layer_tensors(MTP, &mut t);
+    for (name, dims) in [
+        ("eh_proj.weight", vec![2 * D, D]),
+        ("enorm.weight", vec![D]),
+        ("hnorm.weight", vec![w]),
+        ("hc_head_norm.weight", vec![w]),
+        ("hc_head_down.weight", vec![w, RANK]),
+        ("hc_head_up.weight", vec![RANK, w]),
+    ] {
+        t.push((format!("blk.{MTP}.nextn.{name}"), dims, f32));
+    }
     t
+}
+
+fn layer_tensors(i: usize, t: &mut Vec<(String, Vec<u64>, TensorType)>) {
+    let w = STREAMS * D;
+    let (key, value) = (K_HEADS * STATE, V_HEADS * STATE);
+    let (ch, z) = (2 * key + value, value);
+    let f32 = TensorType::F32;
+    let mut add =
+        |name: &str, dims: Vec<u64>, ty: TensorType| t.push((format!("blk.{i}.{name}"), dims, ty));
+    for m in ["attn", "ffn"] {
+        add(&format!("hc_{m}_norm.weight"), vec![w], f32);
+        add(
+            &format!("hc_{m}_down_inject.weight"),
+            vec![w, RANK + STREAMS],
+            f32,
+        );
+        add(&format!("hc_{m}_up.weight"), vec![RANK, w], f32);
+    }
+    if i == PLE_LAYER {
+        let e = 2 * PLE_HEADS * PLE_DIM;
+        add("ple_key.weight", vec![e, w], TensorType::BF16);
+        add("ple_value.weight", vec![e, D], TensorType::BF16);
+        add("ple_norm_key.weight", vec![w], f32);
+        add("ple_norm_query.weight", vec![w], f32);
+        add("ple_norm_conv.weight", vec![w], f32);
+        add("ple_conv1d.weight", vec![4, w], f32);
+    }
+    if i == ATTENTION || i == MTP {
+        add("attn_q.weight", vec![D, 2 * HEADS * HEAD], f32);
+        add("attn_k.weight", vec![D, KV_HEADS * HEAD], f32);
+        add("attn_v.weight", vec![D, KV_HEADS * HEAD], f32);
+        add("attn_output.weight", vec![HEADS * HEAD, D], f32);
+        add("attn_q_norm.weight", vec![HEAD], f32);
+        add("attn_k_norm.weight", vec![HEAD], f32);
+        add(
+            "indexer.q_proj.weight",
+            vec![D, 4 * INDEX],
+            TensorType::BF16,
+        );
+        add("indexer.k_proj.weight", vec![D, INDEX], TensorType::BF16);
+        add("indexer.q_norm.weight", vec![INDEX], f32);
+        add("indexer.k_norm.weight", vec![INDEX], f32);
+    } else {
+        add("attn_qkv_gate.weight", vec![D, ch + z], f32);
+        add("ssm_beta_alpha.weight", vec![D, 2 * V_HEADS], f32);
+        add("ssm_conv1d.weight", vec![4, ch], f32);
+        add("ssm_dt.bias", vec![V_HEADS], f32);
+        add("ssm_a", vec![V_HEADS], f32);
+        add("ssm_norm.weight", vec![STATE], f32);
+        add("ssm_out.weight", vec![z, D], f32);
+    }
+    add("ffn_gate_inp.weight", vec![D, EXPERTS], f32);
+    add("ffn_gate_inp_shexp.weight", vec![D], f32);
+    add(
+        "ffn_gate_exps.weight",
+        vec![D, N_FF, EXPERTS],
+        TensorType::Q8_0,
+    );
+    add(
+        "ffn_up_exps.weight",
+        vec![D, N_FF, EXPERTS],
+        TensorType::Q8_0,
+    );
+    add(
+        "ffn_down_exps.weight",
+        vec![N_FF, D, EXPERTS],
+        TensorType::Q8_0,
+    );
+    add("ffn_gate_shexp.weight", vec![D, N_FF], f32);
+    add("ffn_up_shexp.weight", vec![D, N_FF], f32);
+    add("ffn_down_shexp.weight", vec![N_FF, D], f32);
 }
 
 /// Values in -1..1 from tensor `k` and position `i`, scattered so that no
@@ -194,7 +211,7 @@ fn tiny() -> Memory {
     let u32s = |v: &[u32]| Value::Array(v.iter().map(|&x| Value::U32(x)).collect());
     let offsets: Vec<u32> = (0..2 * PLE_HEADS as u32).map(|h| 7 * h).collect();
     let keys = vec![
-        ("block_count", Value::U32(LAYERS as u32)),
+        ("block_count", Value::U32(LAYERS as u32 + 1)),
         ("context_length", Value::U32(CONTEXT as u32)),
         ("embedding_length", Value::U32(D as u32)),
         ("attention.head_count", Value::U32(HEADS as u32)),
@@ -206,7 +223,7 @@ fn tiny() -> Memory {
         ("expert_used_count", Value::U32(2)),
         ("expert_feed_forward_length", Value::U32(N_FF as u32)),
         ("expert_shared_feed_forward_length", Value::U32(N_FF as u32)),
-        ("nextn_predict_layers", Value::U32(0)),
+        ("nextn_predict_layers", Value::U32(1)),
         ("ssm.conv_kernel", Value::U32(4)),
         ("ssm.state_size", Value::U32(STATE as u32)),
         ("ssm.group_count", Value::U32(K_HEADS as u32)),
@@ -214,7 +231,11 @@ fn tiny() -> Memory {
         ("ssm.inner_size", Value::U32((V_HEADS * STATE) as u32)),
         (
             "attention.recurrent_layers",
-            Value::Array((0..LAYERS).map(|i| Value::Bool(i != ATTENTION)).collect()),
+            Value::Array(
+                (0..=MTP)
+                    .map(|i| Value::Bool(i != ATTENTION && i != MTP))
+                    .collect(),
+            ),
         ),
         ("full_attention_interval", Value::U32(4)),
         ("rope.dimension_count", Value::U32(64)),
@@ -225,7 +246,7 @@ fn tiny() -> Memory {
         ("attention.indexer.head_count", Value::U32(4)),
         ("attention.indexer.key_length", Value::U32(INDEX as u32)),
         ("attention.indexer.top_k", Value::U32(TOP_K)),
-        ("attention.compress_ratios", u32s(&[0, 0, 0, RATIO])),
+        ("attention.compress_ratios", u32s(&[0, 0, 0, RATIO, RATIO])),
         ("ple.layers", u32s(&[PLE_LAYER as u32])),
         ("ple.ngram_size", Value::U32(3)),
         ("ple.heads_per_ngram", Value::U32(PLE_HEADS as u32)),
@@ -274,6 +295,7 @@ fn qwen4_on_cuda_matches_the_cpu_and_changes_no_bit() {
     logits_match_the_cpu(&gpu, &model);
     greedy_tokens_match_the_cpu(&gpu, &model);
     exactness(&gpu, &model);
+    drafts_change_no_token(&gpu, &model);
     drop(gpu);
 
     // Three slots for all 32 experts: most picks run on the host or come
@@ -294,6 +316,7 @@ fn qwen4_on_cuda_matches_the_cpu_and_changes_no_bit() {
     );
     logits_match_the_cpu(&gpu, &model);
     exactness(&gpu, &model);
+    drafts_change_no_token(&gpu, &model);
     let stats = gpu.stats().unwrap();
     assert!(stats.host_experts > 0 && stats.loaded > 0, "{stats:?}");
 }
@@ -377,6 +400,49 @@ fn greedy_tokens_match_the_cpu(gpu: &CudaModel, model: &kinetic_models::Model) {
         ));
     }
     assert_eq!(got, want);
+}
+
+/// The device's hidden rows carry the streams the prediction block reads,
+/// and verifying drafts of the block, which runs on the host, changes no
+/// token of greedy decoding.
+fn drafts_change_no_token(gpu: &CudaModel, model: &kinetic_models::Model) {
+    use kinetic_models::speculative::{Costs, Decoder, Greedy, MtpDrafter, Target};
+    let n = 24;
+    let width = (1 + STREAMS as usize) * D as usize;
+    let mut state = gpu.new_state().unwrap();
+    let (mut scores, hidden) = Target::score(gpu, &mut state, &PROMPT, false);
+    assert_eq!(hidden.len(), PROMPT.len() * width);
+    let cpu = model.run(&mut model.new_state(), &PROMPT, false).hidden;
+    let close = hidden
+        .iter()
+        .zip(&cpu)
+        .all(|(g, c)| (g - c).abs() <= 0.05 * c.abs().max(1.0));
+    assert!(close, "the device's hidden rows are not the CPU's");
+    let mut plain = Vec::new();
+    for _ in 0..n {
+        plain.push(scores[0]);
+        scores = Target::score(gpu, &mut state, &plain[plain.len() - 1..], false).0;
+    }
+
+    let mut decoder = Decoder::new(MtpDrafter::new(gpu).expect("a prediction block"));
+    // drafts of a model of noise never come true; these are verified anyway
+    decoder.max_pause = 0;
+    decoder.costs = Costs::fixed(&[1.0]);
+    decoder.reach.guess(0, &[0; 4], false);
+    decoder.reach.judge(&[0; 4]);
+    let mut state = gpu.new_state().unwrap();
+    let mut context = PROMPT.to_vec();
+    decoder.prefill(gpu, &mut Greedy, &mut state, &context, 0);
+    let (mut drafted, mut passes) = (0, 0);
+    while context.len() < PROMPT.len() + n {
+        let left = PROMPT.len() + n - context.len();
+        let step = decoder.step(gpu, &mut Greedy, &mut state, &mut context, left, |_| false);
+        drafted += step.drafted;
+        passes += 1;
+    }
+    eprintln!("{n} tokens in {passes} passes, {drafted} drafted");
+    assert_eq!(context[PROMPT.len()..], plain[..]);
+    assert!(drafted > 0, "nothing drafted");
 }
 
 fn exactness<'m>(gpu: &CudaModel<'m>, model: &kinetic_models::Model<'m>) {

@@ -6,6 +6,7 @@
 mod inkling_tiny;
 
 use kinetic_gguf::{GgufFile, TensorType, Value};
+use kinetic_models::speculative::argmax;
 
 use inkling_tiny::{write, Memory, Tensor};
 
@@ -16,16 +17,16 @@ const VOCAB: u64 = 12;
 const LAYERS: usize = 4;
 const PLE_LAYER: usize = 1;
 const ATTENTION: usize = 3;
+const MTP: usize = LAYERS;
 const MULTIPLIERS: [u64; 3] = [23703573157769, 20109073645365, 8052911324071];
 const TOKENS: [u32; 12] = [3, 7, 1, 9, 11, 4, 4, 2, 8, 5, 0, 6];
 
 /// Names and dimensions of the tiny model's tensors, in the order of the
 /// NumPy reference: two streams of 8, three delta-rule layers, the second
-/// with the n-gram input, and one sparse attention layer that keeps two
-/// blocks of two positions.
+/// with the n-gram input, one sparse attention layer that keeps two blocks
+/// of two positions, and last a prediction block with sparse attention.
 fn tensors() -> Vec<(String, Vec<u64>)> {
     let w = STREAMS * D;
-    let (ch, z) = (2 * 2 * 4 + 4 * 4, 4 * 4);
     let mut t: Vec<(String, Vec<u64>)> = [
         ("token_embd.weight", vec![D, VOCAB]),
         ("output.weight", vec![D, VOCAB]),
@@ -37,54 +38,71 @@ fn tensors() -> Vec<(String, Vec<u64>)> {
     .map(|(n, d)| (n.to_string(), d))
     .collect();
     for i in 0..LAYERS {
-        let mut add = |name: &str, dims: Vec<u64>| t.push((format!("blk.{i}.{name}"), dims));
-        for m in ["attn", "ffn"] {
-            add(&format!("hc_{m}_norm.weight"), vec![w]);
-            add(
-                &format!("hc_{m}_down_inject.weight"),
-                vec![w, RANK + STREAMS],
-            );
-            add(&format!("hc_{m}_up.weight"), vec![RANK, w]);
-        }
-        if i == PLE_LAYER {
-            add("ple_key.weight", vec![8, w]);
-            add("ple_value.weight", vec![8, D]);
-            add("ple_norm_key.weight", vec![w]);
-            add("ple_norm_query.weight", vec![w]);
-            add("ple_norm_conv.weight", vec![w]);
-            add("ple_conv1d.weight", vec![4, w]);
-        }
-        if i == ATTENTION {
-            add("attn_q.weight", vec![D, 16]);
-            add("attn_k.weight", vec![D, 4]);
-            add("attn_v.weight", vec![D, 4]);
-            add("attn_output.weight", vec![8, D]);
-            add("attn_q_norm.weight", vec![4]);
-            add("attn_k_norm.weight", vec![4]);
-            add("indexer.q_proj.weight", vec![D, 8]);
-            add("indexer.k_proj.weight", vec![D, 4]);
-            add("indexer.q_norm.weight", vec![4]);
-            add("indexer.k_norm.weight", vec![4]);
-        } else {
-            add("attn_qkv_gate.weight", vec![D, ch + z]);
-            add("ssm_beta_alpha.weight", vec![D, 8]);
-            add("ssm_conv1d.weight", vec![4, ch]);
-            add("ssm_dt.bias", vec![4]);
-            add("ssm_a", vec![4]);
-            add("ssm_norm.weight", vec![4]);
-            add("ssm_out.weight", vec![z, D]);
-        }
-        add("ffn_gate_inp.weight", vec![D, 4]);
-        add("ffn_gate_inp_shexp.weight", vec![D]);
-        add("ffn_gate_exps.weight", vec![D, 4, 4]);
-        add("ffn_up_exps.weight", vec![D, 4, 4]);
-        add("ffn_down_exps.weight", vec![4, D, 4]);
-        add("ffn_gate_shexp.weight", vec![D, 4]);
-        add("ffn_up_shexp.weight", vec![D, 4]);
-        add("ffn_down_shexp.weight", vec![4, D]);
+        layer_tensors(i, &mut t);
     }
     t.push(("per_layer_token_embd.weight".into(), vec![2, 28]));
+    layer_tensors(MTP, &mut t);
+    for (name, dims) in [
+        ("eh_proj.weight", vec![2 * D, D]),
+        ("enorm.weight", vec![D]),
+        ("hnorm.weight", vec![w]),
+        ("hc_head_norm.weight", vec![w]),
+        ("hc_head_down.weight", vec![w, RANK]),
+        ("hc_head_up.weight", vec![RANK, w]),
+    ] {
+        t.push((format!("blk.{MTP}.nextn.{name}"), dims));
+    }
     t
+}
+
+fn layer_tensors(i: usize, t: &mut Vec<(String, Vec<u64>)>) {
+    let w = STREAMS * D;
+    let (ch, z) = (2 * 2 * 4 + 4 * 4, 4 * 4);
+    let mut add = |name: &str, dims: Vec<u64>| t.push((format!("blk.{i}.{name}"), dims));
+    for m in ["attn", "ffn"] {
+        add(&format!("hc_{m}_norm.weight"), vec![w]);
+        add(
+            &format!("hc_{m}_down_inject.weight"),
+            vec![w, RANK + STREAMS],
+        );
+        add(&format!("hc_{m}_up.weight"), vec![RANK, w]);
+    }
+    if i == PLE_LAYER {
+        add("ple_key.weight", vec![8, w]);
+        add("ple_value.weight", vec![8, D]);
+        add("ple_norm_key.weight", vec![w]);
+        add("ple_norm_query.weight", vec![w]);
+        add("ple_norm_conv.weight", vec![w]);
+        add("ple_conv1d.weight", vec![4, w]);
+    }
+    if i == ATTENTION || i == MTP {
+        add("attn_q.weight", vec![D, 16]);
+        add("attn_k.weight", vec![D, 4]);
+        add("attn_v.weight", vec![D, 4]);
+        add("attn_output.weight", vec![8, D]);
+        add("attn_q_norm.weight", vec![4]);
+        add("attn_k_norm.weight", vec![4]);
+        add("indexer.q_proj.weight", vec![D, 8]);
+        add("indexer.k_proj.weight", vec![D, 4]);
+        add("indexer.q_norm.weight", vec![4]);
+        add("indexer.k_norm.weight", vec![4]);
+    } else {
+        add("attn_qkv_gate.weight", vec![D, ch + z]);
+        add("ssm_beta_alpha.weight", vec![D, 8]);
+        add("ssm_conv1d.weight", vec![4, ch]);
+        add("ssm_dt.bias", vec![4]);
+        add("ssm_a", vec![4]);
+        add("ssm_norm.weight", vec![4]);
+        add("ssm_out.weight", vec![z, D]);
+    }
+    add("ffn_gate_inp.weight", vec![D, 4]);
+    add("ffn_gate_inp_shexp.weight", vec![D]);
+    add("ffn_gate_exps.weight", vec![D, 4, 4]);
+    add("ffn_up_exps.weight", vec![D, 4, 4]);
+    add("ffn_down_exps.weight", vec![4, D, 4]);
+    add("ffn_gate_shexp.weight", vec![D, 4]);
+    add("ffn_up_shexp.weight", vec![D, 4]);
+    add("ffn_down_shexp.weight", vec![4, D]);
 }
 
 fn tiny() -> Memory {
@@ -109,7 +127,7 @@ fn tiny() -> Memory {
         .collect();
     let u32s = |v: &[u32]| Value::Array(v.iter().map(|&x| Value::U32(x)).collect());
     let keys = vec![
-        ("block_count", Value::U32(LAYERS as u32)),
+        ("block_count", Value::U32(LAYERS as u32 + 1)),
         ("context_length", Value::U32(64)),
         ("embedding_length", Value::U32(D as u32)),
         ("attention.head_count", Value::U32(2)),
@@ -121,7 +139,7 @@ fn tiny() -> Memory {
         ("expert_used_count", Value::U32(2)),
         ("expert_feed_forward_length", Value::U32(4)),
         ("expert_shared_feed_forward_length", Value::U32(4)),
-        ("nextn_predict_layers", Value::U32(0)),
+        ("nextn_predict_layers", Value::U32(1)),
         ("ssm.conv_kernel", Value::U32(4)),
         ("ssm.state_size", Value::U32(4)),
         ("ssm.group_count", Value::U32(2)),
@@ -129,7 +147,11 @@ fn tiny() -> Memory {
         ("ssm.inner_size", Value::U32(16)),
         (
             "attention.recurrent_layers",
-            Value::Array((0..LAYERS).map(|i| Value::Bool(i != ATTENTION)).collect()),
+            Value::Array(
+                (0..=MTP)
+                    .map(|i| Value::Bool(i != ATTENTION && i != MTP))
+                    .collect(),
+            ),
         ),
         ("full_attention_interval", Value::U32(4)),
         ("rope.dimension_count", Value::U32(4)),
@@ -140,7 +162,7 @@ fn tiny() -> Memory {
         ("attention.indexer.head_count", Value::U32(2)),
         ("attention.indexer.key_length", Value::U32(4)),
         ("attention.indexer.top_k", Value::U32(4)),
-        ("attention.compress_ratios", u32s(&[0, 0, 0, 2])),
+        ("attention.compress_ratios", u32s(&[0, 0, 0, 2, 2])),
         ("ple.layers", u32s(&[PLE_LAYER as u32])),
         ("ple.ngram_size", Value::U32(3)),
         ("ple.heads_per_ngram", Value::U32(2)),
@@ -220,6 +242,52 @@ fn rollback_and_truncation_match_running_less() {
     assert_eq!(got, want[7 * vocab..]);
 }
 
+/// The prediction block, fed every position's streams and the token after
+/// it, then chained twice on its own rows and greedy tokens, against the
+/// NumPy reference of llama.cpp's graph_mtp; a batch of entries and a
+/// rolled-back chain leave what feeding them one at a time leaves.
+#[test]
+fn prediction_block_matches_the_reference() {
+    let file = tiny();
+    let model = kinetic_models::load(&file).unwrap();
+    let (d, vocab, n) = (D as usize, VOCAB as usize, TOKENS.len());
+    let hidden = model.run(&mut model.new_state(), &TOKENS, true).hidden;
+    let row = hidden.len() / n;
+    assert_eq!(row, d + model.mtp_streams_width());
+    assert_eq!(row, (1 + STREAMS as usize) * d);
+
+    let mut state = model.new_mtp_state().unwrap();
+    let mut got = Vec::new();
+    let mut fed = Vec::new();
+    for p in 0..n - 1 {
+        fed = model.mtp_forward(&mut state, &hidden[p * row..][..row], &TOKENS[p + 1..p + 2]);
+        got.extend(model.draft_logits(&fed[..d], vocab));
+    }
+    let chain = |state: &mut _, got: &mut Vec<f32>| {
+        let mut out = fed.clone();
+        for _ in 0..2 {
+            let next = argmax(&got[got.len() - vocab..]);
+            out = model.mtp_forward(state, &out, &[next]);
+            got.extend(model.draft_logits(&out[..d], vocab));
+        }
+    };
+    model.mtp_checkpoint(&mut state);
+    chain(&mut state, &mut got);
+    for (i, (got, want)) in got.iter().zip(MTP_LOGITS).enumerate() {
+        assert!((got - want).abs() < 1e-4, "logit {i}: {got} against {want}");
+    }
+    assert_eq!(got.len(), MTP_LOGITS.len());
+
+    model.mtp_rollback(&mut state, 2, 0);
+    let mut again = got[..(n - 1) * vocab].to_vec();
+    chain(&mut state, &mut again);
+    assert_eq!(again, got, "a rolled-back chain differs");
+
+    let mut batch = model.new_mtp_state().unwrap();
+    let last = model.mtp_forward(&mut batch, &hidden[..(n - 1) * row], &TOKENS[1..]);
+    assert_eq!(last, fed, "a batch of entries differs");
+}
+
 /// Loads a real file, every tensor and key read, and runs two tokens.
 #[test]
 #[ignore]
@@ -247,4 +315,21 @@ const LOGITS: [f32; 144] = [
     0.268981, -0.717149, -0.1435, 0.339397, -0.0289233, -0.0730837, 0.364007, 0.0414927, 0.475862, 0.434423, -0.254866, 0.546278,
     0.610851, 0.148203, 0.0907161, 0.534239, 0.167597, 0.0141047, 0.270255, 0.0909859, -0.577283, 0.193644, -0.478162, -0.653895,
     0.805084, 0.36199, -0.370419, 0.817087, -0.710623, -0.358416, -0.0115068, -0.698619, 0.261059, 0.000496247, -0.615019, 0.273062,
+];
+
+#[rustfmt::skip]
+const MTP_LOGITS: [f32; 156] = [
+    -0.317138, 0.424771, -0.0715139, -0.299574, 0.161655, -0.0539494, -0.0575616, 0.179219, -0.240098, -0.0399972, 0.0745752, -0.222534,
+    0.242716, -0.160726, 0.0294948, 0.217777, -0.147012, 0.00455594, 0.0681093, -0.171951, 0.270528, 0.0431704, -0.307665, 0.245589,
+    0.371924, 0.039663, -0.078422, 0.38488, -0.157573, -0.0654658, -0.00895759, -0.144617, -0.101299, 0.00399857, -0.208641, -0.0883428,
+    -0.252667, -0.0032056, 0.10396, -0.263334, 0.250946, 0.0932924, -0.138662, 0.240278, -0.294495, -0.149329, 0.427581, -0.305163,
+    0.31282, -0.354451, 0.118701, 0.326083, -0.250201, 0.131964, -0.0936694, -0.236938, 0.272674, -0.0804063, -0.11082, 0.285937,
+    0.405527, -0.130149, -0.0346427, 0.423386, -0.253844, -0.0167844, 0.0477439, -0.235986, 0.198378, 0.0656022, -0.346686, 0.216236,
+    0.167956, 0.0735482, 0.0154625, 0.213653, -0.294662, 0.0611597, -0.136985, -0.248964, 0.349841, -0.0912875, -0.350556, 0.395538,
+    -0.43648, -0.233087, 0.306031, -0.437188, 0.284502, 0.305323, -0.282406, 0.283794, -0.0418595, -0.283114, 0.438215, -0.0425676,
+    -0.303257, 0.056804, 0.0558436, -0.287264, 0.0210477, 0.0718369, -0.0494949, 0.037041, -0.19572, -0.0335015, 0.391827, -0.179726,
+    -0.154105, 0.388476, -0.175947, -0.156391, 0.0228401, -0.178233, 0.283703, 0.0205546, -0.300499, 0.281417, 0.00116323, -0.302785,
+    -0.118924, -0.219231, 0.192221, -0.138442, 0.18924, 0.172703, -0.171664, 0.169721, -0.203143, -0.191183, 0.453945, -0.222661,
+    0.31562, -0.107767, -0.154499, 0.307079, -0.0893523, -0.163041, 0.162062, -0.0978942, 0.202664, 0.15352, -0.361685, 0.194123,
+    -0.292054, 0.29179, -0.0795896, -0.290652, 0.13808, -0.0781871, 0.0833792, 0.139482, -0.324056, 0.0847817, 0.22297, -0.322653,
 ];

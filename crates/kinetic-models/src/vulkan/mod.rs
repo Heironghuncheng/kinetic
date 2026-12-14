@@ -301,6 +301,7 @@ impl<'m> VulkanModel<'m> {
         let mtp = model
             .mtp
             .as_ref()
+            .filter(|m| m.streams.is_none())
             .map(|m| VulkanMtp::upload(&gpu, m, &mut ropes))
             .transpose()?;
         Ok(VulkanModel {

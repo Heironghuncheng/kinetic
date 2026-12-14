@@ -25,7 +25,8 @@ use crate::arch::inkling2::Network;
 use crate::blocks::Streams;
 use crate::folds::Folds;
 use crate::loader::Loader;
-use crate::model::{Layer, Mtp};
+use crate::model::Layer;
+use crate::mtp::Mtp;
 use crate::per_layer::PerLayer;
 use crate::LoadError;
 

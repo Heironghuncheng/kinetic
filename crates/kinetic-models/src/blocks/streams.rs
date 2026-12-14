@@ -82,8 +82,9 @@ impl StreamMix<'_> {
 
 impl Streams<'_> {
     /// Runs the embeddings `x` of `tokens`, one row of `d` per token, from
-    /// position `pos0` through `layers` and returns the head's input. With
-    /// `tap`, the mean of the streams before each layer goes to it.
+    /// position `pos0` through `layers` and returns the streams after the
+    /// last one. With `tap`, the mean of the streams before each layer goes
+    /// to it.
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn forward(
         &self,
@@ -95,7 +96,7 @@ impl Streams<'_> {
         states: &mut [MixerState],
         mut tap: Option<&mut Tap>,
     ) -> Vec<f32> {
-        let (count, eps) = (self.count, self.eps);
+        let count = self.count;
         let d = x.len() / tokens.len();
         let mut wide: Vec<f32> = x
             .chunks_exact(d)
@@ -110,17 +111,42 @@ impl Streams<'_> {
                 input.forward(&mut wide, tokens, tree, s);
                 continue;
             }
-            let [before_mixer, before_ffn] = self.mixes[i]
+            let mixes = self.mixes[i]
                 .as_ref()
                 .expect("every layer but an input has its mixes");
-            let (h, w) = before_mixer.mix(&wide, count, eps);
-            let y = layer.mixer.forward(&h, pos0, None, tree, state);
-            add(&mut wide, &y, &w, count);
-            let (h, w) = before_ffn.mix(&wide, count, eps);
-            let y = layer.feed_forward(&h, &h, eps);
-            add(&mut wide, &y, &w, count);
+            self.layer(mixes, layer, &mut wide, pos0, tree, state);
         }
-        self.head.mix(&wide, count, eps).0
+        wide
+    }
+
+    /// Runs `layer`, whose mixes are `mixes`, on the streams `wide` of
+    /// tokens from position `pos0`.
+    pub(crate) fn layer(
+        &self,
+        [before_mixer, before_ffn]: &[StreamMix; 2],
+        layer: &Layer,
+        wide: &mut [f32],
+        pos0: usize,
+        tree: Option<&Tree>,
+        state: &mut MixerState,
+    ) {
+        let (count, eps) = (self.count, self.eps);
+        let (h, w) = before_mixer.mix(wide, count, eps);
+        let y = layer.mixer.forward(&h, pos0, None, tree, state);
+        add(wide, &y, &w, count);
+        let (h, w) = before_ffn.mix(wide, count, eps);
+        let y = layer.feed_forward(&h, &h, eps);
+        add(wide, &y, &w, count);
+    }
+
+    /// The output head's input from the streams `wide`.
+    pub(crate) fn head(&self, wide: &[f32]) -> Vec<f32> {
+        self.head.mix(wide, self.count, self.eps).0
+    }
+
+    /// The output head's input from the streams `wide` through `head`.
+    pub(crate) fn head_with(&self, head: &StreamMix, wide: &[f32]) -> Vec<f32> {
+        head.mix(wide, self.count, self.eps).0
     }
 
     /// The mean of the streams of every row.

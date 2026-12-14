@@ -11,7 +11,8 @@ use crate::blocks::{
 };
 use crate::folds::Folds;
 use crate::loader::Loader;
-use crate::model::{Layer, Mtp};
+use crate::model::Layer;
+use crate::mtp::Mtp;
 use crate::LoadError;
 
 struct Dims {
@@ -127,6 +128,7 @@ pub(crate) fn load<'a>(
                     folds,
                 )?,
                 head_norm,
+                streams: None,
             })
         }
         n => {

@@ -12,6 +12,7 @@ use crate::blocks::{
 };
 use crate::loader::Loader;
 use crate::model::Layer;
+use crate::mtp::{Mtp, MtpStreams};
 use crate::LoadError;
 
 pub(crate) const FAMILY: Family = Family::decoder(&["qwen4exp"], build);
@@ -83,18 +84,18 @@ fn build<'a>(l: &Loader<'a>, b: &Basics) -> Result<Stack<'a>, LoadError> {
         ]));
     }
     let head = mix(l, "output_hc", &dims, false)?;
-    // the prediction block is not run yet; drafts come from lookups
-    let prediction: Vec<String> = l
-        .header()
-        .tensors
-        .iter()
-        .map(|t| t.name.clone())
-        .filter(|n| (n_layer..all).any(|i| n.starts_with(&format!("blk.{i}."))))
-        .collect();
-    let mut skipped: Vec<&str> = prediction.iter().map(String::as_str).collect();
-    skipped.extend(SKIPPED);
-    l.check_all_read(&skipped)?;
+    let mtp = match n_mtp {
+        0 => None,
+        1 => Some(prediction(l, n_layer, ratios[n_layer], &dims)?),
+        n => {
+            return Err(LoadError(format!(
+                "{n} prediction blocks are not supported"
+            )))
+        }
+    };
+    l.check_all_read(SKIPPED)?;
     Ok(Stack {
+        mtp,
         streams: Some(Streams {
             count: dims.streams,
             mixes,
@@ -102,6 +103,31 @@ fn build<'a>(l: &Loader<'a>, b: &Basics) -> Result<Stack<'a>, LoadError> {
             eps: dims.eps,
         }),
         ..layers.into()
+    })
+}
+
+/// The prediction block `i`: a layer like the model's, fed by every stream
+/// after the last layer projected beside the next token's embedding.
+fn prediction<'a>(l: &Loader<'a>, i: usize, ratio: usize, c: &Dims) -> Result<Mtp<'a>, LoadError> {
+    let t = |s: &str| format!("blk.{i}.nextn.{s}");
+    let wide = c.streams * c.d;
+    let mixer = match ratio {
+        0 => Mixer::Attention(attention(l, i, c)?),
+        ratio => Mixer::Sparse(Box::new(sparse(l, i, c, ratio)?)),
+    };
+    Ok(Mtp {
+        eh_proj: l.matrix(&t("eh_proj.weight"), 2 * c.d, c.d)?,
+        embd_norm: l.vector(&t("enorm.weight"), c.d)?,
+        hidden_norm: l.vector(&t("hnorm.weight"), wide)?,
+        layer: layer(l, i, mixer, c)?,
+        head_norm: Vec::new(),
+        streams: Some(MtpStreams {
+            mixes: [
+                mix(l, &format!("blk.{i}.hc_attn"), c, true)?,
+                mix(l, &format!("blk.{i}.hc_ffn"), c, true)?,
+            ],
+            head: mix(l, &format!("blk.{i}.nextn.hc_head"), c, false)?,
+        }),
     })
 }
 

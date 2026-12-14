@@ -408,15 +408,15 @@ impl<'m> CudaModel<'m> {
             .as_ref()
             .map(|p| CudaPerLayer::upload(&gpu, p, model.eps))
             .transpose()?;
-        // A prediction block with routed experts of its own is left out;
-        // speculative decoding then drafts from lookups. Over several
+        // A prediction block with routed experts of its own, or over
+        // streams, stays on the host, which runs it for drafts. Over several
         // devices the block goes to the main one before the layers, so that
         // they are placed beside it.
         let upload_mtp = || {
             model
                 .mtp
                 .as_ref()
-                .filter(|m| m.layer.experts.is_none())
+                .filter(|m| m.layer.experts.is_none() && m.streams.is_none())
                 .map(|m| mtp::CudaMtp::upload(&gpu, m, model.eps))
                 .transpose()
         };
@@ -454,7 +454,7 @@ impl<'m> CudaModel<'m> {
                     || model
                         .mtp
                         .as_ref()
-                        .is_some_and(|m| m.layer.experts.is_none());
+                        .is_some_and(|m| m.layer.experts.is_none() && m.streams.is_none());
                 let embd = match device {
                     true => Embeddings::Device(table()?),
                     false => Embeddings::Host,
@@ -985,7 +985,7 @@ impl<'m> CudaModel<'m> {
         let d = self.n_embd;
         let mut out = Output {
             greedy: Vec::new(),
-            hidden: vec![0.0; tokens.len() * d],
+            hidden: vec![0.0; tokens.len() * self.hidden_width()],
             logits: Vec::new(),
         };
         let passes = self.routes_on_host() && self.network.is_none() && self.streams.is_none();
@@ -1097,8 +1097,8 @@ impl<'m> CudaModel<'m> {
                     self.queue_head(&mut state.work.scratch, rows)?;
                     self.read_head(&state.work.scratch, m, logits, &mut out)?;
                 }
-                let hidden = &mut out.hidden[done * d..][..n * d];
-                state.work.scratch.h.values().copy_range_to(0, hidden)?;
+                let w = self.hidden_width();
+                self.read_hidden(&state.work, &mut out.hidden[done * w..][..n * w])?;
             }
             state.pos += n;
             done += n;
@@ -1107,6 +1107,39 @@ impl<'m> CudaModel<'m> {
             s.drain(&mut out.hidden)?;
         }
         Ok(out)
+    }
+
+    /// Values per token of the hidden rows a run returns: the head's input,
+    /// then what only the prediction block reads.
+    fn hidden_width(&self) -> usize {
+        self.n_embd + self.host.mtp_streams_width()
+    }
+
+    /// Copies the hidden rows of the batch just run in `work` to `out`, as
+    /// many as it holds.
+    fn read_hidden(&self, work: &Work, out: &mut [f32]) -> kinetic_cuda::Result<()> {
+        let (d, w) = (self.n_embd, self.host.mtp_streams_width());
+        let head = work.scratch.h.values();
+        if w == 0 {
+            return head.copy_range_to(0, out);
+        }
+        let n = out.len() / (d + w);
+        let (mut h, mut wide) = (vec![0.0; n * d], vec![0.0; n * w]);
+        head.copy_range_to(0, &mut h)?;
+        let streams = work
+            .streams
+            .as_ref()
+            .expect("a state of a model with streams");
+        streams.read(&mut wide)?;
+        for ((row, h), wide) in out
+            .chunks_exact_mut(d + w)
+            .zip(h.chunks_exact(d))
+            .zip(wide.chunks_exact(w))
+        {
+            row[..d].copy_from_slice(h);
+            row[d..].copy_from_slice(wide);
+        }
+        Ok(())
     }
 
     /// Records the one-token step over the batch in `work`, which holds

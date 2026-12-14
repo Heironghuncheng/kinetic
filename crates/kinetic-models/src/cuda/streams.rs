@@ -294,6 +294,12 @@ struct Part<'a> {
 }
 
 impl StreamBuffers {
+    /// Copies the streams of the first rows of the last batch, as many as
+    /// `out` holds, to `out`.
+    pub fn read(&self, out: &mut [f32]) -> kinetic_cuda::Result<()> {
+        self.wide.copy_range_to(0, out)
+    }
+
     pub fn size_bytes(&self) -> usize {
         let f32s = [
             &self.wide,
