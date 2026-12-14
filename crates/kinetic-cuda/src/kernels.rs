@@ -266,7 +266,8 @@ impl Kernels {
     /// without, they must go in steps of at most that many. Devices without
     /// tensor cores run them with f32 products and attention, attention to
     /// heads of 64 in steps of [`MAX_BATCH`] tokens, and the delta rule in
-    /// chunks on the CUDA cores.
+    /// chunks on the CUDA cores. Attention to heads of 96 runs in steps of
+    /// [`MAX_BATCH`] tokens on all devices.
     pub fn large_batches(&self) -> bool {
         self.attn_flash.is_some() || !self.tensor_cores
     }
