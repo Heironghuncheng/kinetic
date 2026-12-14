@@ -10,6 +10,14 @@ the rules in [Versioning](https://veloresearch.github.io/kinetic/versioning.html
 
 - Microsoft Phi-3 Mini 4K Instruct (`phi3`) on the CPU, tested with
   Microsoft's Q4_K_M GGUF. The 128K variant is not supported.
+- Images for LFM3-VL, LFM3-Omni and d1 through their `lfm3vl` vision
+  projector, sized and resized as llama.cpp does it; the encoder runs on the
+  CPU, the language model wherever it runs.
+
+### Added
+
+- `kinetic run --image FILE` puts images before the prompt, with
+  `--mmproj` for the projector.
 
 ### Fixed
 

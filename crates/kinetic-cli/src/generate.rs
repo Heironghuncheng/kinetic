@@ -9,22 +9,44 @@ use serde_json::{json, Map, Value};
 
 use crate::{GenArgs, Result};
 
+/// The text of a prompt and the image files that go before it.
+pub struct Prompt<'p> {
+    pub text: &'p str,
+    pub images: &'p [Vec<u8>],
+}
+
+impl Prompt<'_> {
+    /// The user message: plain text, or the images' parts then the text.
+    fn message(&self) -> Value {
+        let content = match self.images.is_empty() {
+            true => json!(self.text),
+            false => {
+                let image = json!({"type": "image_url", "image_url": {"url": ""}});
+                let mut parts = vec![image; self.images.len()];
+                parts.push(json!({"type": "text", "text": self.text}));
+                parts.into()
+            }
+        };
+        json!({"role": "user", "content": content})
+    }
+}
+
 /// Answers `prompt`, and writes its receipt to `receipt` if given; the
 /// status line names `device`.
 pub fn answer(
     engine: &Engine,
     gen: &GenArgs,
-    prompt: &str,
+    prompt: Prompt,
     device: &str,
     receipt: Option<&Path>,
 ) -> Result<()> {
     let mut messages = system(gen);
-    messages.push(json!({"role": "user", "content": prompt}));
+    messages.push(prompt.message());
     let mut request = gen.request(engine.default_sampling());
     if receipt.is_some() {
         kinetic_server::receipt::seed(&mut request.sampling);
     }
-    let c = stream(engine, &messages, &request, Some(device))?;
+    let c = stream(engine, &messages, prompt.images, &request, Some(device))?;
     if let Some(file) = receipt {
         crate::receipt::save(engine, messages.into(), &request, &c, Some(file))?;
         eprintln!("[receipt written to {}]", file.display());
@@ -39,15 +61,17 @@ fn system(gen: &GenArgs) -> Vec<Value> {
         .collect()
 }
 
-/// Streams the answer to `messages` to stdout and a status line to stderr,
-/// naming `device` if given.
+/// Streams the answer to `messages`, whose image parts are `images` in
+/// order, to stdout and a status line to stderr, naming `device` if given.
 pub(crate) fn stream(
     engine: &Engine,
     messages: &[Value],
+    images: &[Vec<u8>],
     request: &Request,
     device: Option<&str>,
 ) -> Result<Completion> {
-    let prompt = engine.chat_prompt(messages, &Map::new())?;
+    let mut prompt = engine.chat_prompt(messages, &Map::new())?;
+    prompt.images = images.to_vec();
     let mut status = Status::new();
     let mut out = io::stdout().lock();
     let mut failed = None;

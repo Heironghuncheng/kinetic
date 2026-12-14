@@ -116,6 +116,15 @@ kinetic run model.gguf "Name three rivers." --temp 0.8 --receipt answer.json
 kinetic verify-receipt answer.json
 ```
 
+`--image FILE` puts an image before the prompt's text; repeat it for more.
+The model needs its vision projector, stored with it or given with
+`--mmproj FILE`. A receipt does not record images, so the two do not go
+together.
+
+```sh
+kinetic run LFM3-VL-2B-Q4_K_M.gguf --mmproj mmproj-LFM3-VL-2B-Q8_0.gguf --image photo.png "What is in this picture?"
+```
+
 ### Generation options
 
 `run` and `chat` take these:

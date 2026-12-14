@@ -49,6 +49,8 @@ const IMAGE_PLACEHOLDERS: &[(&str, Option<[&str; 2]>)] = &[
     ("<|image_pad|>", None),
     // gemma 4, as llama.cpp's mtmd wraps it
     ("<|image|>", Some(["<|image>", "<image|>"])),
+    // lfm3, whose template writes the markers around it
+    ("<|image|>", None),
 ];
 
 /// A request the engine cannot serve as asked.

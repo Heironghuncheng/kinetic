@@ -14,10 +14,12 @@ mod device;
 #[cfg(target_arch = "x86_64")]
 mod flash;
 mod gemma4v;
+mod lfm3vl;
 mod loader;
 mod ops;
 mod preprocess;
 mod qwen3vl;
+mod resample;
 
 use std::fmt;
 #[cfg(feature = "cuda")]
@@ -102,6 +104,7 @@ type Load = for<'a> fn(&Loader<'a>) -> Result<Box<dyn Projector<'a> + 'a>, Error
 const PROJECTORS: &[(&str, Load)] = &[
     ("qwen3vl_merger", qwen3vl::load),
     ("gemma4v", gemma4v::load),
+    ("lfm3vl", lfm3vl::load),
 ];
 
 /// Largest image the processor accepts by default, in image tokens.

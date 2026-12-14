@@ -911,7 +911,7 @@ fn plain(engine: &Engine, gen: &GenArgs) -> Result<()> {
             "/clear" => messages = opening(gen.system.as_deref()),
             text => {
                 messages.push(json!({"role": "user", "content": text}));
-                let c = stream(engine, &messages, &request, None)?;
+                let c = stream(engine, &messages, &[], &request, None)?;
                 messages.push(json!({"role": "assistant", "content": c.content}));
             }
         }

@@ -90,8 +90,15 @@ enum Command {
         )]
         prompt_flag: Option<String>,
         /// Write a receipt that reproduces the answer to FILE
-        #[arg(long, value_name = "FILE")]
+        #[arg(long, value_name = "FILE", conflicts_with = "image")]
         receipt: Option<PathBuf>,
+        /// Vision projector of a multimodal model [default: the one stored
+        /// with the model]
+        #[arg(long, value_name = "FILE")]
+        mmproj: Option<PathBuf>,
+        /// An image for the prompt, placed before its text; repeat for more
+        #[arg(long, value_name = "FILE")]
+        image: Vec<PathBuf>,
         #[command(flatten)]
         gen: GenArgs,
     },
@@ -683,6 +690,8 @@ fn run(cli: Cli) -> Result<()> {
             prompt,
             prompt_flag,
             receipt,
+            mmproj,
+            image,
             gen,
         } => {
             let (model, first) = model.split()?;
@@ -692,13 +701,31 @@ fn run(cli: Cli) -> Result<()> {
                 }
                 (first, prompt) => first.or(prompt).or(prompt_flag),
             };
-            with_engine(&model, None, &gen.runtime, Some(1), |engine, device, _| {
-                let prompt = match prompt {
-                    Some(p) => p,
-                    None => std::io::read_to_string(std::io::stdin())?,
-                };
-                generate::answer(engine, &gen, &prompt, device, receipt.as_deref())
-            })
+            let images = image
+                .iter()
+                .map(|p| std::fs::read(p).map_err(|e| format!("{}: {e}", p.display())))
+                .collect::<std::result::Result<Vec<_>, _>>()?;
+            let mmproj = match images.is_empty() {
+                true => mmproj,
+                false => mmproj.or_else(|| model.projector.clone()),
+            };
+            with_engine(
+                &model,
+                mmproj.as_deref(),
+                &gen.runtime,
+                Some(1),
+                |engine, device, _| {
+                    let prompt = match prompt {
+                        Some(p) => p,
+                        None => std::io::read_to_string(std::io::stdin())?,
+                    };
+                    let prompt = generate::Prompt {
+                        text: &prompt,
+                        images: &images,
+                    };
+                    generate::answer(engine, &gen, prompt, device, receipt.as_deref())
+                },
+            )
         }
         Command::Chat { model, mmproj, gen } => {
             let mut model = model.locate()?;

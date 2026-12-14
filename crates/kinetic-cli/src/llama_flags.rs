@@ -113,10 +113,6 @@ const UNSUPPORTED: &[(&[&str], &str)] = &[
         "pipe the prompt in: kinetic run <model> < prompt.txt",
     ),
     (
-        &["--image"],
-        "send images to the server: kinetic serve <model> --mmproj <projector>",
-    ),
-    (
         &["--control-vector", "--control-vector-scaled"],
         "control vectors are not supported yet; LoRA adapters are, with --lora",
     ),

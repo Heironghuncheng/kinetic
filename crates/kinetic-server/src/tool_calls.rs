@@ -381,8 +381,9 @@ impl<'s> Python<'s> {
 }
 
 /// `messages` as chat templates expect them: the arguments of earlier tool
-/// calls as objects, where clients send them as JSON text, and text content
-/// where clients send none.
+/// calls as objects, where clients send them as JSON text, text content
+/// where clients send none, and image parts typed `image`, the type every
+/// template knows.
 pub fn template_messages(messages: &[Value]) -> Vec<Value> {
     let mut messages = messages.to_vec();
     // openai clients send `content: null` next to tool calls; templates
@@ -391,6 +392,14 @@ pub fn template_messages(messages: &[Value]) -> Vec<Value> {
         if m.get("content").is_none_or(Value::is_null) {
             m.insert("content".into(), Value::from(""));
         }
+    }
+    let parts = messages
+        .iter_mut()
+        .filter_map(|m| m.get_mut("content")?.as_array_mut())
+        .flatten()
+        .filter_map(Value::as_object_mut);
+    for part in parts.filter(|p| p.get("type").and_then(Value::as_str) == Some("image_url")) {
+        part.insert("type".into(), "image".into());
     }
     let calls = messages
         .iter_mut()
@@ -591,5 +600,19 @@ mod tests {
         let out = template_messages(&messages);
         assert_eq!(out[0]["content"], "");
         assert_eq!(out[1]["content"], "hi");
+    }
+
+    #[test]
+    fn image_parts_are_typed_image() {
+        let messages = [json!({"role": "user", "content": [
+            {"type": "image_url", "image_url": {"url": "data:,"}},
+            {"type": "text", "text": "What is it?"},
+        ]})];
+        let out = template_messages(&messages);
+        assert_eq!(
+            out[0]["content"][0],
+            json!({"type": "image", "image_url": {"url": "data:,"}})
+        );
+        assert_eq!(out[0]["content"][1]["type"], "text");
     }
 }

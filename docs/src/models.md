@@ -90,8 +90,10 @@ images. The projector file names its vision tower in `clip.projector_type`
 |------------------|---------------------------------|
 | `qwen3vl_merger` | Qwen3.5, Ternary Bonsai 2       |
 | `gemma4v`        | Gemma 4                         |
+| `lfm3vl`         | LFM3-VL, LFM3-Omni, d1          |
 
-When the model runs on a CUDA GPU, images are encoded there too. A prompt with images runs
+When the model runs on a CUDA GPU, images are encoded there too, except
+with `lfm3vl`, which encodes on the CPU. A prompt with images runs
 on the GPU when every layer of the model is there, and on the CPU
 otherwise. More projectors are [coming](roadmap.md).
 

@@ -433,7 +433,7 @@ code blocks with highlighting. `/raw` shows the plain text for copying.
 
 <img src="assets/demos/markdown.gif" alt="kinetic chat drawing an answer as Markdown: a table and highlighted Rust code" width="100%">
 
-**Images.** Qwen3.5 and Gemma 4 see images through their vision projector,
+**Images.** Qwen3.5, Gemma 4 and LFM3-VL see images through their vision projector,
 stored with the model or given with `--mmproj`. `/image PATH` attaches a
 file; `/image` alone takes the image on the clipboard.
 
@@ -537,7 +537,7 @@ way.
 **Embeddings and reranking.** An embedding model (BGE, nomic-embed,
 EmbeddingGemma, Qwen3-Embedding) answers `/v1/embeddings`; Qwen3-Reranker
 answers `/v1/rerank`. **Images.** With `--mmproj`, chat requests carry
-images for Qwen3.5 and Gemma 4, as inline data only: the server never
+images for Qwen3.5, Gemma 4 and LFM3-VL, as inline data only: the server never
 fetches a URL.
 
 <p align="center">
@@ -575,7 +575,7 @@ Examples: [Python, C and Rust](https://veloresearch.github.io/kinetic/bindings.h
 | Llama 3, Mistral, Mistral Nemo, SmolLM2 | `llama` | |
 | Microsoft Phi-3 Mini 4K Instruct | `phi3` | Microsoft's Q4_K_M GGUF; use `--device cpu` for the tested configuration. CUDA and 128K are not supported |
 | Gemma 3 | `gemma3` | |
-| LFM3, LFM2 | `lfm3`, `lfm2` | convolution and attention |
+| LFM3, LFM2 | `lfm3`, `lfm2` | convolution and attention; LFM3-VL and LFM3-Omni with images |
 | Granite 3 and 4.0 | `granite`, `granitehybrid`, `granitemoe` | dense, hybrid, MoE |
 | OLMo 2, Falcon-H1 | `olmo2`, `falcon-h1` | |
 | EXAONE 4.0, ERNIE 4.5, Hunyuan | `exaone4`, `ernie4_5`, `hunyuan-dense` | |
@@ -585,7 +585,7 @@ Examples: [Python, C and Rust](https://veloresearch.github.io/kinetic/bindings.h
 | Qwen3-Reranker | `qwen3` | `/v1/rerank` |
 
 Images need the model's vision projector (`mmproj`): `qwen3vl_merger` for
-Qwen3.5, `gemma4v` for Gemma 4.
+Qwen3.5, `gemma4v` for Gemma 4, `lfm3vl` for LFM3-VL and LFM3-Omni.
 
 **Weights:** F32, F16, BF16, Q8_0, Q4_0, Q4_1, Q5_0, Q5_1, the K-quants
 (Q2_K to Q6_K), the IQ formats (IQ1_S to IQ4_XS), TQ1_0, TQ2_0, MXFP4, NVFP4,
