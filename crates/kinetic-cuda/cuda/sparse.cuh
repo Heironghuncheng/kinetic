@@ -44,7 +44,14 @@ struct IndexArgs {
     // Tokens of the launch, and the first of them in the batch.
     unsigned n;
     unsigned first;
+    // Positions `keys` holds as a ring, or 0 when it holds every position.
+    unsigned ring;
 };
+
+// Where `keys` holds the key of position `pos`.
+__device__ __forceinline__ size_t index_key_at(const IndexArgs& a, unsigned pos) {
+    return static_cast<size_t>(a.ring ? pos % a.ring : pos) * a.dim;
+}
 
 // RMS norm of one head and the NeoX rotation of its first `rope_dims` values
 // to `pos`; block `dim` threads, thread i holding element i.
@@ -73,7 +80,7 @@ extern "C" __global__ void index_prepare(IndexArgs a) {
     const unsigned t = blockIdx.x, h = blockIdx.y, i = threadIdx.x;
     const unsigned pos = a.batch[0] + t;
     if (h == a.heads) {
-        a.keys[static_cast<size_t>(pos) * a.dim + i] = a.k[static_cast<size_t>(t) * a.dim + i];
+        a.keys[index_key_at(a, pos) + i] = a.k[static_cast<size_t>(t) * a.dim + i];
         return;
     }
     float* q = a.q + (static_cast<size_t>(t) * a.heads + h) * a.dim;
@@ -86,7 +93,7 @@ extern "C" __global__ void index_pool(IndexArgs a) {
     if ((pos + 1) % a.ratio != 0) return;
     const unsigned b = (pos + 1) / a.ratio - 1, first = b * a.ratio;
     float sum = 0.0f;
-    for (unsigned r = 0; r < a.ratio; ++r) sum += a.keys[static_cast<size_t>(first + r) * a.dim + i];
+    for (unsigned r = 0; r < a.ratio; ++r) sum += a.keys[index_key_at(a, first + r) + i];
     const float v = index_head(a, sum / static_cast<float>(a.ratio), a.k_norm[i], first);
     a.pooled[static_cast<size_t>(b) * a.dim + i] = v;
 }
@@ -199,4 +206,14 @@ extern "C" __global__ void index_select(IndexArgs a) {
         }
         missing = round >= missing ? 0 : missing - round;
     }
+}
+
+// grid words / 256, block 256: the blocks any of `n` tokens keeps, from
+// their masks of `words` words each.
+extern "C" __global__ void index_union(const unsigned* keep, unsigned* out, unsigned words, unsigned n) {
+    const unsigned w = blockIdx.x * blockDim.x + threadIdx.x;
+    if (w >= words) return;
+    unsigned bits = 0;
+    for (unsigned t = 0; t < n; ++t) bits |= keep[static_cast<size_t>(t) * words + w];
+    out[w] = bits;
 }

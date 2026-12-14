@@ -72,6 +72,12 @@ struct AttnArgs {
     const unsigned* keep;
     unsigned keep_ratio;
     unsigned keep_words;
+    // Per block of `keep_ratio` positions, the block of the cache that
+    // holds it, or null when position p sits at slot p.
+    const unsigned* blocks;
+    // Per token, how many chunks it attends to, then their indices in
+    // order, `max_chunks + 1` values in all; null for every chunk.
+    unsigned* chunks;
 };
 
 // Whether token `t` of the launch attends to position `p`.
@@ -82,7 +88,9 @@ __device__ __forceinline__ bool attn_kept(const AttnArgs& a, unsigned t, unsigne
 }
 
 __device__ __forceinline__ unsigned attn_slot(const AttnArgs& a, unsigned pos) {
-    return a.window ? pos % a.slots : pos;
+    if (a.window) return pos % a.slots;
+    if (a.blocks) return a.blocks[pos / a.keep_ratio] * a.keep_ratio + pos % a.keep_ratio;
+    return pos;
 }
 
 // A full cache holds positions below `slots`; the host never runs past
@@ -227,12 +235,12 @@ extern "C" __global__ void attn_prepare(AttnArgs a) {
 // order at the end. One step loads a position of every stream, so a warp has
 // ATTN_STREAMS rows in flight and its score reductions overlap.
 template <unsigned E, unsigned G, bool QK, bool QV>
-__device__ __forceinline__ void attn_chunk_one(const AttnArgs& a, unsigned t, unsigned h0, unsigned c) {
+__device__ __forceinline__ void attn_chunk_one(const AttnArgs& a, unsigned t, unsigned h0, unsigned chunk,
+                                               unsigned c) {
     constexpr unsigned HD = E * WARP, S = ATTN_STREAMS;
     const unsigned kvh = h0 / (a.n_head / a.n_head_kv);
     const unsigned pos = a.batch[0] + t;
     const unsigned start = attn_start(a, pos);
-    const unsigned chunk = start / ATTN_CHUNK + c;
     const unsigned lo = max(chunk * ATTN_CHUNK, start), hi = min(chunk * ATTN_CHUNK + ATTN_CHUNK, pos + 1);
 
     const unsigned lane = threadIdx.x % WARP;
@@ -337,10 +345,14 @@ __device__ __forceinline__ void attn_chunk_impl(const AttnArgs& a) {
     const unsigned t = blockIdx.x / blocks, h0 = blockIdx.x % blocks * G;
     const unsigned pos = a.batch[0] + t;
     if (!attn_fits(a, pos)) return;
+    const unsigned warp = blockIdx.y * ATTN_WARPS + threadIdx.x / WARP, step = gridDim.y * ATTN_WARPS;
+    if (a.chunks) {
+        const unsigned* list = a.chunks + static_cast<size_t>(t) * (a.max_chunks + 1);
+        for (unsigned c = warp; c < list[0]; c += step) attn_chunk_one<E, G, QK, QV>(a, t, h0, list[1 + c], c);
+        return;
+    }
     const unsigned first = attn_start(a, pos) / ATTN_CHUNK, last = pos / ATTN_CHUNK;
-    for (unsigned c = blockIdx.y * ATTN_WARPS + threadIdx.x / WARP; first + c <= last;
-         c += gridDim.y * ATTN_WARPS)
-        attn_chunk_one<E, G, QK, QV>(a, t, h0, c);
+    for (unsigned c = warp; first + c <= last; c += step) attn_chunk_one<E, G, QK, QV>(a, t, h0, first + c, c);
 }
 
 template <unsigned G, bool QK, bool QV>
@@ -366,6 +378,29 @@ __device__ __forceinline__ void attn_chunk_dispatch(const AttnArgs& a) {
 ATTN_CHUNK_KERNEL(1)
 ATTN_CHUNK_KERNEL(2)
 
+// grid tokens, block WARP: the chunks each token attends to, those holding a
+// position it keeps, in order. Chunks without one would leave the combine
+// nothing but exact zeros to add, so skipping them changes no bit.
+extern "C" __global__ void attn_live_chunks(AttnArgs a) {
+    const unsigned t = blockIdx.x, lane = threadIdx.x;
+    const unsigned pos = a.batch[0] + t, last = pos / ATTN_CHUNK;
+    unsigned* list = a.chunks + static_cast<size_t>(t) * (a.max_chunks + 1);
+    unsigned count = 0;
+    for (unsigned c0 = 0; c0 <= last; c0 += WARP) {
+        const unsigned c = c0 + lane;
+        bool live = false;
+        if (c <= last) {
+            const unsigned hi = min(c * ATTN_CHUNK + ATTN_CHUNK, pos + 1);
+            for (unsigned p = c * ATTN_CHUNK; p < hi && !live; p += a.keep_ratio) live = attn_kept(a, t, p);
+        }
+        const unsigned votes = __ballot_sync(FULL_MASK, live);
+        const unsigned at = count + __popc(votes & ((1u << lane) - 1));
+        if (live && at < a.max_chunks) list[1 + at] = c;
+        count += __popc(votes);
+    }
+    if (lane == 0) list[0] = min(count, a.max_chunks);
+}
+
 constexpr unsigned ATTN_COMBINE_THREADS = 64;
 
 // grid (tokens * n_head, head_dim / ATTN_COMBINE_THREADS), block
@@ -380,7 +415,8 @@ extern "C" __global__ void attn_combine(AttnArgs a) {
     const unsigned pos = a.batch[0] + t;
     if (!attn_fits(a, pos)) return;
     const unsigned first = attn_start(a, pos) / ATTN_CHUNK;
-    const unsigned chunks = pos / ATTN_CHUNK - first + 1;
+    const unsigned chunks = a.chunks ? a.chunks[static_cast<size_t>(t) * (a.max_chunks + 1)]
+                                     : pos / ATTN_CHUNK - first + 1;
     const float* p = a.partial + static_cast<size_t>(th) * a.max_chunks * (hd + 2);
 
     float mx = -CUDART_INF_F;

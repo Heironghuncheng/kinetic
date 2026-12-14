@@ -58,6 +58,7 @@ mod memory;
 mod module;
 mod moe;
 mod norm;
+mod paged;
 pub mod peer;
 mod pinned;
 mod relative;
@@ -69,7 +70,10 @@ mod streams;
 mod vision;
 
 pub use argmax::Argmax;
-pub use attention::{AttentionIo, AttentionParams, AttentionShape, KeepMask, KvCache, KvType};
+pub use attention::{
+    kept_chunks, AttentionIo, AttentionParams, AttentionShape, KeepMask, KvCache, KvType, Paged,
+    PAGED_QUERIES,
+};
 pub use batch::Batch;
 pub use context::{peer_access_allowed, Context};
 pub use delta_net::{DeltaIo, DeltaParams, DeltaShape, DeltaState, Flow, HostState};
@@ -88,6 +92,7 @@ pub use moe::{
     ROUTE_MAX_EXPERTS,
 };
 pub use norm::{AddNorm, RmsNorm};
+pub use paged::{Moves, PagedKv, NOT_STAGED};
 pub use pinned::PinnedBuffer;
 pub use relative::{RelIo, RelShape, RelWeights};
 pub use short_conv::ConvState;

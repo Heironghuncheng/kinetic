@@ -5,9 +5,10 @@ use crate::batch::Batch;
 use crate::context::Context;
 use crate::error::{Error, Result};
 use crate::gemv::MAX_BATCH;
-use crate::kernels::{launch_struct, Kernels};
+use crate::kernels::{arg, launch_struct, Kernels};
 use crate::memory::DeviceBuffer;
 use crate::module::LaunchConfig;
+use crate::pinned::PinnedBuffer;
 use crate::stream::Stream;
 
 /// Must match sparse.cuh.
@@ -56,30 +57,121 @@ impl IndexShape {
     }
 }
 
-/// The index keys of a sequence: every position's as projected, and each
-/// complete block's pooled.
+/// The index keys of a sequence: every position's as projected, or only
+/// the latest in a ring, and each complete block's pooled.
 pub struct IndexKeys {
     keys: DeviceBuffer<f32>,
     pooled: DeviceBuffer<f32>,
     capacity: usize,
+    /// Positions `keys` holds as a ring; 0 for all of them.
+    ring: usize,
+    dim: usize,
 }
 
 impl IndexKeys {
     pub fn new(ctx: &Rc<Context>, shape: &IndexShape, capacity: usize) -> Result<IndexKeys> {
+        IndexKeys::with_ring(ctx, shape, capacity, 0)
+    }
+
+    /// Index keys that keep the projected keys of only the last `ring`
+    /// positions, a multiple of the block size, at least a block more than
+    /// any batch; 0 keeps all of them.
+    pub fn with_ring(
+        ctx: &Rc<Context>,
+        shape: &IndexShape,
+        capacity: usize,
+        ring: usize,
+    ) -> Result<IndexKeys> {
         shape.check()?;
+        if !ring.is_multiple_of(shape.ratio) {
+            return Err(Error::Shape(format!(
+                "a ring of {ring} index keys for blocks of {}",
+                shape.ratio
+            )));
+        }
+        let held = if ring == 0 { capacity } else { ring };
         Ok(IndexKeys {
-            keys: DeviceBuffer::new(ctx, capacity * shape.dim)?,
+            keys: DeviceBuffer::new(ctx, held * shape.dim)?,
             pooled: DeviceBuffer::new(ctx, shape.blocks(capacity).max(1) * shape.dim)?,
             capacity,
+            ring,
+            dim: shape.dim,
         })
+    }
+
+    /// Where `keys` holds position `pos`.
+    fn row(&self, pos: usize) -> usize {
+        match self.ring {
+            0 => pos,
+            ring => pos % ring,
+        }
+    }
+
+    /// Queues copying the projected keys of positions `pos..pos + n`, all
+    /// in the ring, into `out`.
+    ///
+    /// # Safety
+    ///
+    /// `out` must not be read, written or freed until `stream` has passed
+    /// the copies.
+    pub unsafe fn take(
+        &self,
+        pos: usize,
+        n: usize,
+        out: &mut PinnedBuffer<f32>,
+        stream: &Stream,
+    ) -> Result<()> {
+        let mut done = 0;
+        while done < n {
+            let row = self.row(pos + done);
+            let len = (n - done).min(self.keys.len() / self.dim - row);
+            // SAFETY: as the caller guarantees for `out`.
+            unsafe {
+                out.download(
+                    done * self.dim,
+                    &self.keys,
+                    row * self.dim..(row + len) * self.dim,
+                    stream,
+                )?;
+            }
+            done += len;
+        }
+        Ok(())
+    }
+
+    /// Writes projected keys of positions `pos..`, one row of the key size
+    /// each, where the ring or the buffer holds them.
+    pub fn put(&mut self, pos: usize, keys: &[f32]) -> Result<()> {
+        let n = keys.len() / self.dim;
+        let mut done = 0;
+        while done < n {
+            let row = self.row(pos + done);
+            let len = (n - done).min(self.keys.len() / self.dim - row);
+            self.keys.copy_range_from(
+                row * self.dim,
+                &keys[done * self.dim..(done + len) * self.dim],
+            )?;
+            done += len;
+        }
+        Ok(())
     }
 
     pub fn size_bytes(&self) -> usize {
         4 * (self.keys.len() + self.pooled.len())
     }
 
-    /// The projected keys of positions `0..len`.
+    /// Positions the ring of projected keys holds, 0 when it holds all.
+    pub fn ring(&self) -> usize {
+        self.ring
+    }
+
+    /// The projected keys of positions `0..len`, of keys that keep all.
     pub fn save(&self, len: usize) -> Result<Vec<f32>> {
+        if self.ring != 0 {
+            return Err(Error::Shape(
+                "a ring of index keys keeps only the latest".into(),
+            ));
+        }
         let mut out = vec![0.0; len * self.keys.len() / self.capacity];
         self.keys.copy_range_to(0, &mut out)?;
         Ok(out)
@@ -125,6 +217,7 @@ struct IndexArgs {
     words: u32,
     n: u32,
     first: u32,
+    ring: u32,
 }
 
 /// Values of the scores a pass over up to [`MAX_BATCH`] tokens at a time
@@ -150,10 +243,11 @@ impl Kernels {
         let n = batch.len();
         let capacity = keys.capacity;
         let (blocks, words) = (shape.blocks(capacity).max(1), shape.words(capacity));
-        if batch.pos() + n > capacity {
+        if batch.pos() + n > capacity || (keys.ring != 0 && n + shape.ratio > keys.ring) {
             return Err(Error::Shape(format!(
-                "positions up to {} in index keys of {capacity}",
-                batch.pos() + n
+                "positions up to {} in index keys of {capacity}, ring {}",
+                batch.pos() + n,
+                keys.ring
             )));
         }
         io.q.check_holds(n * shape.heads * shape.dim, "index queries")?;
@@ -184,6 +278,7 @@ impl Kernels {
             words: words as u32,
             n: n as u32,
             first: 0,
+            ring: keys.ring as u32,
         };
         let config = |grid: [usize; 2], threads: u32| LaunchConfig {
             grid: [grid[0] as u32, grid[1] as u32, 1],
@@ -228,8 +323,9 @@ impl Kernels {
         })
     }
 
-    /// Queues pooling every block complete in the first `len` positions of
-    /// `keys`, as after loading them.
+    /// Queues pooling every block that positions `pos..pos + len` complete,
+    /// `batch` starting at `pos`, as after loading their keys; a ring must
+    /// hold the blocks whole, from a `pos` at a block's start.
     pub fn index_pool_all(
         &self,
         shape: &IndexShape,
@@ -264,17 +360,52 @@ impl Kernels {
             words: 0,
             n: len as u32,
             first: 0,
+            ring: keys.ring as u32,
         };
-        if batch.pos() != 0 || len > keys.capacity {
-            return Err(Error::Shape("pooling needs a batch from position 0".into()));
+        let pos = batch.pos();
+        let ring_fits = keys.ring == 0 || (pos.is_multiple_of(shape.ratio) && len <= keys.ring);
+        if pos + len > keys.capacity || !ring_fits {
+            return Err(Error::Shape(format!(
+                "pooling {len} positions from {pos} in index keys of {}",
+                keys.capacity
+            )));
         }
         let config = LaunchConfig {
             grid: [len as u32, 1, 1],
             block: [shape.dim as u32, 1, 1],
             shared_bytes: 0,
         };
-        // SAFETY: matches `index_pool(IndexArgs)`; it reads keys below `len`
-        // and writes the pooled keys of the blocks they complete.
+        // SAFETY: matches `index_pool(IndexArgs)`; it reads the keys of the
+        // blocks the positions complete, all held as checked, and writes
+        // their pooled keys below the capacity.
         unsafe { launch_struct(&self.index_pool, config, stream, &args) }
+    }
+}
+
+impl Kernels {
+    /// Queues writing to `out` from word `at` on the blocks that any of
+    /// the masks of `tokens` in `keep`, `words` words each, keeps.
+    pub fn index_union(
+        &self,
+        keep: &DeviceBuffer<u32>,
+        words: usize,
+        tokens: std::ops::Range<usize>,
+        out: &mut DeviceBuffer<u32>,
+        at: usize,
+        stream: &Stream,
+    ) -> Result<()> {
+        keep.check_holds(tokens.end * words, "attention masks")?;
+        out.check_holds(at + words, "union of masks")?;
+        let (keep, out_ptr) = (keep.ptr_at(tokens.start * words), out.ptr_at(at));
+        let (w, count) = (words as u32, tokens.len() as u32);
+        let config = LaunchConfig {
+            grid: [w.div_ceil(256), 1, 1],
+            block: [256, 1, 1],
+            shared_bytes: 0,
+        };
+        let mut args = [arg(&keep), arg(&out_ptr), arg(&w), arg(&count)];
+        // SAFETY: matches `index_union(const unsigned*, unsigned*, unsigned,
+        // unsigned)`; both buffers hold what it touches, as checked.
+        unsafe { self.index_union.launch(config, stream, &mut args) }
     }
 }
