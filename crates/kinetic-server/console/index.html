@@ -413,9 +413,10 @@ function fillLives() {
   $("l-att").hidden = !m.layers.some(l => l.kind === "attention") || m.layers.every(l => l.kind === "attention");
 }
 
-/* The model as a block of plates, one per layer in order, with the embedding in front and the output head behind.
-   A plate's size follows its weights; its tiles are coloured by where they live. A passing token threads the
-   experts it picked. Clicking a plate parts the block around it and shows its tensors. */
+/* Views the model as a block of plates, one per layer in order, the embedding in front and the output head behind.
+   Each plate's size follows its weights and its tiles are coloured by where they live.
+   Lines thread the experts a passing token picked.
+   Opening a plate parts the block around it and shows its tensors. */
 const S = 6, GRID = 16, STEP = 0.62, GAP = 3.4;
 const cam = { yaw: -0.92, pitch: 0.42, dist: 40, tx: 0, ty: 2.4, tz: 0, zoom: 0.92 };
 const view = { sel: null, open: false, t: 0, hover: null, cell: null, drag: null, moved: false, drawn: [] };
@@ -503,7 +504,7 @@ function pickExperts(layer, seed) {
   if (live && !state.demo) return live;
   const e = state.model.layers[layer].experts; if (!e) return [];
   return Array.from({ length: e.used }, (_, k) => {
-    const h = (Math.imul(seed, 2654435761) + layer * 40503 + k * 9973) >>> 0, want = (h % 100) < 77 ? "g" : "r";
+    const h = (Math.imul(seed, 3405945895) + layer * 40503 + k * 9973) >>> 0, want = (h % 100) < 77 ? "g" : "r";
     for (let i = 0, at = (h >>> 8) % e.count; i < e.count; i++, at = (at + 1) % e.count) if (e.place[at] === want) return at;
     return (h >>> 8) % e.count;
   });
