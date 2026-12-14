@@ -20,6 +20,15 @@ the rules in [Versioning](https://veloresearch.github.io/kinetic/versioning.html
   the GPUs; without it, use `--split-mode layer`
   ([#40](https://github.com/Veloresearch/kinetic/pull/40), @brianporeilly).
 
+### Changed
+
+- Warm Start keeps an eighth of the RAM, from 1 to 8 GiB, for prompt
+  states, and four times that on disk but at most a quarter of the free
+  space, where it kept 1 GiB and 2 GiB. A model that leaves no room for
+  the eighth in RAM keeps 1 GiB, and a disk whose free space is unknown
+  2 GiB. `--cache-memory` and `--cache-disk` set them
+  ([#55](https://github.com/Veloresearch/kinetic/pull/55), @brianporeilly).
+
 ### Fixed
 
 - Gemma 3 models from Ollama now load when their GGUF headers omit the

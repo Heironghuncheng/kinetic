@@ -167,6 +167,8 @@ fn rerun_runtime(
         cache_dir: None,
         no_prompt_cache: true,
         cache_spacing: 256,
+        cache_memory: None,
+        cache_disk: None,
         cache_type_k: cache("cache-type-k")?,
         cache_type_v: cache("cache-type-v")?,
         sign_key: None,

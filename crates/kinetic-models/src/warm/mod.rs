@@ -671,3 +671,8 @@ pub fn default_dir() -> Option<PathBuf> {
     }?;
     Some(base.join("kinetic").join("warm"))
 }
+
+/// Bytes of the cache files in `dir`, of every model.
+pub fn disk_bytes(dir: &Path) -> u64 {
+    disk::cache_bytes(dir)
+}

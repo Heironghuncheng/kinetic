@@ -178,6 +178,11 @@ fn create_private_dir(dir: &Path) -> io::Result<()> {
     builder.create(dir)
 }
 
+/// Bytes of every file this module writes in `dir`.
+pub fn cache_bytes(dir: &Path) -> u64 {
+    cache_files(dir).map_or(0, |files| files.iter().map(|f| f.1).sum())
+}
+
 /// Every file this module writes, finished or not, with its size and age.
 fn cache_files(dir: &Path) -> io::Result<Vec<(PathBuf, u64, SystemTime)>> {
     let mut out = Vec::new();

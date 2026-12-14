@@ -127,8 +127,12 @@ prompts part. On the CPU a prompt resumes at any multiple of 32 tokens, so
 each request of an agent loop runs at most 31 tokens of the one before
 again.
 
-- States are kept in memory (up to 1 GiB) and in your cache directory (up
-  to 2 GiB, least recently used out first), so they survive a restart.
+- States are kept in memory (an eighth of the RAM, from 1 to 8 GiB, or
+  1 GiB when the model leaves no room for it, `--cache-memory`) and in
+  your cache directory (four times that, at most a quarter of the free
+  space, `--cache-disk`; least recently used out first), so they survive
+  a restart. A state too big for memory resumes
+  from its file.
 - A state is restored only when the prompt processing it saves outweighs
   restoring it, at speeds Kinetic measures as it goes; files are written in
   the background.
