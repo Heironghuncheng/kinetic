@@ -157,6 +157,16 @@ impl Drafter<Toy> for Zeros {
     }
 }
 
+/// [`Zeros`] that counts how often it was asked.
+struct Asked(usize);
+
+impl Drafter<Toy> for Asked {
+    fn propose(&mut self, _model: &Toy, _context: &[u32], limit: usize) -> Vec<u32> {
+        self.0 += 1;
+        vec![0; limit]
+    }
+}
+
 const PROMPT: [u32; 8] = [1, 2, 3, 1, 2, 3, 1, 2];
 const N: usize = 40;
 
@@ -445,4 +455,20 @@ fn drafts_that_never_pay_cost_no_pass() {
         let (tokens, passes, _) = speculative(&mut Greedy, &mut decoder);
         assert_eq!((tokens, passes), (plain(&mut Greedy), N), "ratio {ratio}");
     }
+}
+
+/// Once its drafts are judged unable to pay, a dear drafter is asked for
+/// them only now and then, so a plain step pays nothing for drafting.
+#[test]
+fn a_dear_drafter_whose_drafts_cannot_pay_is_seldom_asked() {
+    let linear: Vec<f32> = (2..=N).map(|r| r as f32).collect();
+    let mut decoder = Decoder::new(Asked(0));
+    decoder.costs = Costs::fixed(&linear);
+    // drafting as long as a plain step
+    decoder
+        .costs
+        .record_drafting(std::time::Duration::from_secs(1));
+    let (tokens, passes, _) = speculative(&mut Greedy, &mut decoder);
+    assert_eq!((tokens, passes), (plain(&mut Greedy), N));
+    assert!(decoder.drafter.0 <= 2, "asked {} times", decoder.drafter.0);
 }

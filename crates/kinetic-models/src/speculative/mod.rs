@@ -132,6 +132,10 @@ pub struct Decoder<D> {
     whole: bool,
     pause: usize,
     paused_for: usize,
+    /// Steps since a dear drafter was last asked for a draft, and after
+    /// how many it is asked again.
+    unasked: usize,
+    rejudge: usize,
     /// The token the next step starts with, chosen from the scores after
     /// the context; verification that rejects a draft leaves the token it
     /// drew here.
@@ -160,6 +164,8 @@ impl<D> Decoder<D> {
             whole: false,
             pause: 0,
             paused_for: 0,
+            unasked: 0,
+            rejudge: REJUDGE,
             next: None,
         }
     }
@@ -237,19 +243,22 @@ impl<D> Decoder<D> {
         D: Drafter<M>,
     {
         let next = self.next.take().expect("no token chosen: prefill first");
-        let start = Instant::now();
         context.push(next);
         self.reach.judge(context);
         let len = self
             .draft_len
             .min(self.max_draft)
             .min(limit.saturating_sub(1));
-        let mut draft = if stop(next) || len == 0 || self.paused_for > 0 {
+        let mut draft = if stop(next) || len == 0 || self.paused_for > 0 || !self.asks(len) {
             self.paused_for = self.paused_for.saturating_sub(1);
             Draft::default()
         } else {
-            self.drafter.propose_tree(model, context, len)
+            let asked = Instant::now();
+            let draft = self.drafter.propose_tree(model, context, len);
+            self.costs.record_drafting(asked.elapsed());
+            draft
         };
+        let start = Instant::now();
         draft.truncate(len);
         if !self.tree_pays(&draft) {
             draft.keep_chain();
@@ -321,6 +330,26 @@ impl<D> Decoder<D> {
         }
     }
 
+    /// Whether to ask for a draft of up to `len` tokens: drafting is cheap,
+    /// or drafts so far came true often enough to pay for drafting and
+    /// verifying one, or they were last judged long ago. A drafter not
+    /// asked costs nothing.
+    /// Each time such a look back finds drafting still dear, the next one
+    /// waits twice as long.
+    fn asks(&mut self, len: usize) -> bool {
+        let pays = self.costs.drafting_is_cheap()
+            || !self.reach.judged()
+            || self.costs.best_len(&self.reach.chances(len, self.whole)) > 0;
+        let rejudge = !pays && self.unasked >= self.rejudge;
+        match (pays, rejudge) {
+            (true, _) => self.rejudge = REJUDGE,
+            (false, true) => self.rejudge = (2 * self.rejudge).min(MAX_REJUDGE),
+            (false, false) => {}
+        }
+        self.unasked = if pays || rejudge { 0 } else { self.unasked + 1 };
+        pays || rejudge
+    }
+
     /// Whether verifying all of a branching `draft` beats verifying its
     /// leading chain in expected tokens per unit of cost, a pass costing
     /// one plus [`Decoder::row_cost`] per draft row.
@@ -347,6 +376,12 @@ impl<D> Decoder<D> {
         }
     }
 }
+
+/// Steps after which a drafter too dear for the drafts it made is first
+/// asked again, so that drafts that would now come true are found, and the
+/// most it waits.
+const REJUDGE: usize = 32;
+const MAX_REJUDGE: usize = 1024;
 
 /// The default [`Decoder::row_cost`]: chains only. On the CPU a row costs
 /// about 0.1 of a pass on small models and more on large ones.
