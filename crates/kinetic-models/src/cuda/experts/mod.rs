@@ -7,11 +7,12 @@
 //! room for in host memory and reads the rest from disk.
 //!
 //! Each layer reads its routing back from the device. Cached experts run
-//! there; the others are split between the host and copies into the cache,
-//! so that the host's share and the copies finish soonest, and the host runs
-//! its share while the device runs its own. Experts the host ran are copied
-//! into the cache on a second stream while the host waits for the device.
-//! The cache keeps the experts used most recently.
+//! there; for the others the runtime weighs copying them over against
+//! running them on the host, which mostly wins for a single token, and the
+//! host runs its share while the device runs its own. The next layer's
+//! router, applied to this layer's input, predicts which experts that layer
+//! will pick, and those are copied into the cache on a second stream while
+//! this layer finishes. The cache keeps the experts used most.
 //!
 //! Host and device compute an expert's output to the same bits (see
 //! `blocks/moe/kernels.rs`), and outputs are mixed in pick order on the
@@ -223,7 +224,7 @@ impl CudaExperts {
         ];
         self.queue_device(l, gpu, work, off, (assigned.device, n.min(size)), &parts)?;
         if self.predicts {
-            off.note_predicted(&predict(&gates, &gating, n_exp, picks_per, g));
+            off.admit_predicted(l + 1, &predict(&gates, &gating, n_exp, picks_per, g));
         }
         let outputs = off.run_jobs(l, &h, &assigned.host);
         if !assigned.host.is_empty() {

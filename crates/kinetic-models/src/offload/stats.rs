@@ -6,7 +6,7 @@ pub struct Stats {
     pub tokens: u64,
     /// Routed (token, expert) pairs.
     pub picks: u64,
-    /// Picks whose expert the device already held when its layer ran.
+    /// Picks whose expert was on the device when its layer ran.
     pub hits: u64,
     /// Experts the next layer's router predicted, per layer and pass.
     pub predicted: u64,
