@@ -56,10 +56,11 @@ impl IndexShape {
     }
 }
 
-/// The index keys of a sequence: every position's as projected, and each
-/// complete block's pooled.
+/// The index keys of a sequence: every position's as projected, with its
+/// (time, row, column) rotary position, and each complete block's pooled.
 pub struct IndexKeys {
     keys: DeviceBuffer<f32>,
+    positions: DeviceBuffer<u32>,
     pooled: DeviceBuffer<f32>,
     capacity: usize,
 }
@@ -69,13 +70,14 @@ impl IndexKeys {
         shape.check()?;
         Ok(IndexKeys {
             keys: DeviceBuffer::new(ctx, capacity * shape.dim)?,
+            positions: DeviceBuffer::new(ctx, 3 * capacity.max(1))?,
             pooled: DeviceBuffer::new(ctx, shape.blocks(capacity).max(1) * shape.dim)?,
             capacity,
         })
     }
 
     pub fn size_bytes(&self) -> usize {
-        4 * (self.keys.len() + self.pooled.len())
+        4 * (self.keys.len() + self.positions.len() + self.pooled.len())
     }
 
     /// The projected keys of positions `0..len`.
@@ -85,9 +87,13 @@ impl IndexKeys {
         Ok(out)
     }
 
-    /// Writes projected keys from [`IndexKeys::save`] at position 0 on; the
-    /// pooled keys come from [`Kernels::index_pool_all`].
+    /// Writes projected keys from [`IndexKeys::save`] at position 0 on, each
+    /// turning by its position; the pooled keys come from
+    /// [`Kernels::index_pool_all`].
     pub fn load(&mut self, keys: &[f32]) -> Result<()> {
+        let len = keys.len() / (self.keys.len() / self.capacity);
+        let positions: Vec<u32> = (0..len as u32).flat_map(|p| [p; 3]).collect();
+        self.positions.copy_range_from(0, &positions)?;
         self.keys.copy_range_from(0, keys)
     }
 }
@@ -114,6 +120,8 @@ struct IndexArgs {
     pooled: u64,
     scores: u64,
     keep: u64,
+    grid: u64,
+    positions: u64,
     heads: u32,
     dim: u32,
     rope_dims: u32,
@@ -173,6 +181,8 @@ impl Kernels {
             pooled: keys.pooled.device_ptr(),
             scores: io.scores.device_ptr(),
             keep: io.keep.device_ptr(),
+            grid: batch.grid_ptr(),
+            positions: keys.positions.device_ptr(),
             heads: shape.heads as u32,
             dim: shape.dim as u32,
             rope_dims: shape.rope_dims as u32,
@@ -192,9 +202,10 @@ impl Kernels {
         };
         let dim = shape.dim as u32;
         // SAFETY: the kernels take `IndexArgs`. Every buffer holds what `n`
-        // tokens touch, as checked: keys and pooled keys up to the batch's
-        // last position, scores of MAX_BATCH tokens per launch and masks of
-        // `words` per token.
+        // tokens touch, as checked: keys, their positions and pooled keys up
+        // to the batch's last position, scores of MAX_BATCH tokens per launch
+        // and masks of `words` per token; grid positions, when the batch has
+        // them, follow its ids.
         unsafe {
             launch_struct(
                 &self.index_prepare,
@@ -253,6 +264,8 @@ impl Kernels {
             pooled: keys.pooled.device_ptr(),
             scores: 0,
             keep: 0,
+            grid: 0,
+            positions: keys.positions.device_ptr(),
             heads: shape.heads as u32,
             dim: shape.dim as u32,
             rope_dims: shape.rope_dims as u32,
@@ -273,8 +286,9 @@ impl Kernels {
             block: [shape.dim as u32, 1, 1],
             shared_bytes: 0,
         };
-        // SAFETY: matches `index_pool(IndexArgs)`; it reads keys below `len`
-        // and writes the pooled keys of the blocks they complete.
+        // SAFETY: matches `index_pool(IndexArgs)`; it reads keys and their
+        // positions below `len` and writes the pooled keys of the blocks they
+        // complete.
         unsafe { launch_struct(&self.index_pool, config, stream, &args) }
     }
 }
