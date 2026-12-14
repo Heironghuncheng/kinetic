@@ -207,9 +207,12 @@ fn finds_the_projector_sharing_the_longest_name_start() {
     let files = [
         PathBuf::from("Ternary-Bonsai-2-9B.mmproj-BF16.gguf"),
         PathBuf::from("gemma-4-E2B-it-mmproj.gguf"),
+        PathBuf::from("mmproj-Qwen4-35B-A3B-BF16.gguf"),
     ];
     let found = super::projector_for("gemma-4-E2B_q4_0-it", files.iter());
     assert_eq!(found.as_deref(), Some(files[1].as_path()));
+    let found = super::projector_for("Qwen4-35B-A3B-Ora-2.6bpw", files.iter());
+    assert_eq!(found.as_deref(), Some(files[2].as_path()));
     assert_eq!(super::projector_for("LFM3-1.7B-Q4_K_M", files.iter()), None);
 }
 
