@@ -1,0 +1,537 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Kinetic console</title>
+<style>
+/* Three views. Dashboard: the model drawn block by block, with each token seen crossing it. Requests. Chat. */
+@font-face { font-family: "Manrope"; src: url("fonts/manrope.woff2") format("woff2"); font-weight: 200 800; font-display: swap; }
+@font-face { font-family: "Instrument Serif"; src: url("fonts/serif-italic.woff2") format("woff2"); font-style: italic; font-display: swap; }
+@font-face { font-family: "Geist Mono"; src: url("fonts/geistmono.woff2") format("woff2"); font-weight: 300 600; font-display: swap; }
+:root {
+  color-scheme: dark;
+  --ink: #111113;
+  --cell: #17171b;
+  --cell-2: #1f1f23;
+  --text: #f1f0f3;
+  --sub: #a79fb1;
+  --faint: #6b6672;
+  --orange: #d99a6c;
+  --lavender: #9d8db6;
+  --disk: #3a3641;
+  --night: #0a1030;
+  --plum: #6a3566;
+  --sans: "Manrope", "Segoe UI", system-ui, sans-serif;
+  --serif: "Instrument Serif", Georgia, serif;
+  --mono: "Geist Mono", "Cascadia Mono", Consolas, monospace;
+  --r: 22px;
+}
+* { box-sizing: border-box; }
+html, body { height: 100%; margin: 0; }
+body { background: var(--ink); color: var(--text); font: 400 14px/1.45 var(--sans); display: flex; flex-direction: column; gap: 10px; padding: 10px; }
+button, textarea { font: inherit; color: inherit; }
+button { cursor: pointer; border: 0; }
+:focus-visible { outline: 2px solid var(--orange); outline-offset: 2px; }
+.num { font-family: var(--mono); font-variant-numeric: tabular-nums; }
+em.s { font-family: var(--serif); font-style: italic; font-weight: 400; letter-spacing: 0; }
+
+header { display: flex; align-items: center; gap: 14px; padding: 8px 10px 8px 16px; background: var(--cell); border-radius: 20px; flex: none; }
+.brand { display: block; height: 30px; width: auto; margin-left: -6px; }
+.model { display: flex; align-items: center; gap: 8px; padding: 6px 12px; background: var(--cell-2); border-radius: 12px; color: var(--sub); min-width: 0; }
+.model b { color: var(--text); font-weight: 500; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.dot { width: 7px; height: 7px; border-radius: 50%; background: var(--orange); flex: none; }
+.dot.idle { background: var(--faint); }
+nav { display: flex; gap: 2px; margin-left: auto; }
+nav button { background: none; padding: 7px 13px; border-radius: 12px; color: var(--sub); }
+nav button[aria-current="true"] { background: var(--cell-2); color: var(--text); }
+nav button i { font: 400 11px var(--mono); font-style: normal; color: var(--faint); margin-left: 5px; }
+.primary { background: var(--text); color: var(--ink); font-weight: 600; padding: 8px 16px; border-radius: 13px; }
+.quiet { background: var(--cell-2); padding: 8px 14px; border-radius: 13px; }
+.chip { font-size: 12px; color: var(--ink); background: var(--orange); border-radius: 9px; padding: 3px 9px; font-weight: 600; white-space: nowrap; }
+
+main { flex: 1; min-height: 0; display: flex; flex-direction: column; }
+.view { display: none; flex: 1; min-height: 0; flex-direction: column; gap: 10px; }
+.view.on { display: flex; }
+.card { background: var(--cell); border-radius: var(--r); }
+
+.hero { flex: 1; min-height: 320px; display: flex; flex-direction: column; padding: 22px 26px 16px; gap: 16px; }
+.hero-head { display: flex; align-items: flex-end; gap: 16px; flex-wrap: wrap; }
+.hero h1 { margin: 0; font-size: clamp(24px, 2.5vw, 36px); line-height: 1.04; font-weight: 560; letter-spacing: -1.3px; text-wrap: balance; }
+.hero h1 em.s { font-size: 1.12em; color: var(--orange); }
+.facts { margin-left: auto; display: flex; gap: 22px; color: var(--sub); font-size: 12px; text-align: right; }
+.facts b { display: block; font: 400 16px var(--mono); color: var(--text); }
+.lives { display: grid; gap: 8px; }
+.lives .track { display: flex; gap: 3px; height: 14px; }
+.lives .track i { display: block; border-radius: 5px; min-width: 6px; transition: flex-grow .4s; }
+.lives .keys { display: flex; gap: 6px 26px; flex-wrap: wrap; color: var(--sub); font-size: 13px; }
+.lives .keys b { font: 400 13px var(--mono); color: var(--text); margin-right: 6px; }
+.lives .keys i { display: inline-block; width: 9px; height: 9px; border-radius: 3px; margin-right: 7px; }
+.mapwrap { position: relative; flex: 1; min-height: 160px; }
+#map { position: absolute; inset: 0; width: 100%; height: 100%; display: block; cursor: crosshair; }
+.legend { display: flex; flex-wrap: wrap; gap: 6px 20px; color: var(--faint); font-size: 12px; }
+.legend i { display: inline-block; width: 7px; height: 7px; border-radius: 50%; margin-right: 6px; vertical-align: 0; background: var(--text); }
+#tip { position: absolute; pointer-events: none; background: #26262b; border-radius: 12px; padding: 9px 12px; font-size: 12px; line-height: 1.5; max-width: 280px; box-shadow: 0 8px 24px rgba(0, 0, 0, .45); display: none; z-index: 3; }
+#tip b { font-weight: 560; display: block; }
+#tip span { color: var(--sub); }
+
+.meters { display: grid; grid-template-columns: 1fr 1fr 1.25fr; gap: 10px; flex: none; }
+.meter { padding: 16px 18px 14px; display: flex; flex-direction: column; gap: 4px; min-width: 0; }
+.label { color: var(--sub); font-size: 12px; }
+.big { font: 400 46px/1 var(--mono); letter-spacing: -2px; }
+.big small { font: 400 13px var(--sans); color: var(--sub); letter-spacing: 0; margin-left: 6px; }
+.spark { width: 100%; height: 44px; display: block; margin-top: 4px; }
+.why { display: grid; gap: 9px; margin-top: 2px; }
+.why div { display: grid; grid-template-columns: 1fr auto; gap: 2px 10px; align-items: baseline; }
+.why b { font-weight: 500; }
+.why span { color: var(--sub); font-size: 12px; grid-column: 1; }
+.why .num { grid-row: 1 / span 2; grid-column: 2; font-size: 20px; align-self: center; }
+.bar { grid-column: 1 / -1; height: 4px; border-radius: 2px; background: var(--cell-2); overflow: hidden; }
+.bar i { display: block; height: 100%; background: var(--orange); border-radius: 2px; }
+
+.chat { flex: 1; min-height: 0; display: flex; flex-direction: column; overflow: hidden; width: min(860px, 100%); margin: 0 auto; }
+.pane-head { display: flex; align-items: baseline; gap: 8px; padding: 14px 18px 8px; font-weight: 560; font-size: 15px; letter-spacing: -0.2px; }
+.pane-head span { color: var(--sub); font-weight: 400; font-size: 12px; margin-left: auto; }
+#log { flex: 1; min-height: 0; overflow-y: auto; padding: 4px 18px 10px; display: flex; flex-direction: column; gap: 12px; }
+.msg { max-width: 92%; white-space: pre-wrap; overflow-wrap: anywhere; }
+.msg.me { align-self: flex-end; background: var(--cell-2); padding: 8px 12px; border-radius: 14px 14px 4px 14px; }
+.msg .meta { display: block; margin-top: 5px; color: var(--faint); font: 400 11px var(--mono); }
+.empty { color: var(--sub); margin: auto 0; }
+.empty b { display: block; color: var(--text); font: 400 22px/1.15 var(--serif); font-style: italic; margin-bottom: 6px; }
+form { display: flex; gap: 8px; padding: 8px 10px 10px; align-items: flex-end; }
+textarea { flex: 1; resize: none; background: var(--cell-2); border: 0; border-radius: 14px; padding: 10px 12px; height: 42px; max-height: 120px; }
+textarea::placeholder { color: var(--faint); }
+
+.reqs { flex: 1; min-height: 0; display: flex; flex-direction: column; overflow: hidden; }
+.tablewrap { overflow: auto; padding: 0 8px 10px; flex: 1; min-height: 0; }
+table { width: 100%; border-collapse: collapse; font-size: 12px; }
+th { text-align: left; color: var(--faint); font-weight: 400; padding: 4px 10px; position: sticky; top: 0; background: var(--cell); }
+td { padding: 6px 10px; white-space: nowrap; }
+td.r, th.r { text-align: right; }
+tbody tr:nth-child(odd) td { background: #1b1b1f; }
+tbody td:first-child { border-radius: 9px 0 0 9px; } tbody td:last-child { border-radius: 0 9px 9px 0; }
+
+dialog { background: var(--cell); color: var(--text); border: 0; border-radius: 26px; padding: 20px; width: min(720px, calc(100vw - 32px)); }
+dialog::backdrop { background: rgba(8, 8, 10, .72); }
+dialog h2 { margin: 0 0 4px; font-size: 20px; font-weight: 560; letter-spacing: -0.5px; }
+dialog p { margin: 0 0 14px; color: var(--sub); }
+#card { width: 100%; border-radius: 16px; display: block; image-rendering: auto; }
+.row { display: flex; gap: 8px; margin-top: 14px; flex-wrap: wrap; align-items: center; }
+.row label { color: var(--sub); margin-right: auto; display: flex; gap: 7px; align-items: center; }
+
+@media (max-width: 980px) {
+  body { height: auto; }
+  .meters { grid-template-columns: 1fr 1fr; } .meters .meter:last-child { grid-column: 1 / -1; }
+  .facts { display: none; }
+  .mapwrap { height: 260px; flex: none; }
+}
+@media (max-width: 520px) { .meters { grid-template-columns: 1fr; } nav button { padding: 7px 9px; } .model { display: none; } }
+@media (prefers-reduced-motion: reduce) { * { animation: none !important; transition: none !important; } }
+</style>
+</head>
+<body>
+<header>
+  <img class="brand" src="kinetic.svg" alt="Kinetic" height="30">
+  <div class="model"><i class="dot idle" id="dot"></i><b id="m-name">Loading the model</b><span id="m-state"></span></div>
+  <span class="chip" id="demo" hidden>Sample data</span>
+  <nav aria-label="Views">
+    <button data-view="dashboard" aria-current="true">Dashboard</button>
+    <button data-view="requests">Requests<i id="n-req"></i></button>
+    <button data-view="chat">Chat</button>
+  </nav>
+  <button class="quiet" id="share">Share</button>
+</header>
+
+<main>
+  <div class="view on" id="v-dashboard">
+    <section class="card hero" aria-label="Where the model lives">
+      <div class="hero-head">
+        <h1><span id="h-name">Your model</span>, <em class="s">as it runs.</em></h1>
+        <div class="facts">
+          <div><b id="f-params">–</b>parameters</div>
+          <div><b id="f-size">–</b>file</div>
+          <div><b id="f-ctx">–</b>token window</div>
+        </div>
+      </div>
+      <div class="lives" aria-label="Where the weights live">
+        <div class="track"><i id="b-gpu" style="background:var(--orange)"></i><i id="b-ram" style="background:var(--lavender)"></i><i id="b-disk" style="background:var(--disk)"></i></div>
+        <div class="keys">
+          <span><i style="background:var(--orange)"></i><b id="k-gpu">–</b>on the GPU</span>
+          <span><i style="background:var(--lavender)"></i><b id="k-ram">–</b>in memory</span>
+          <span><i style="background:var(--disk)"></i><b id="k-disk">–</b>read from disk when needed</span>
+        </div>
+      </div>
+      <div class="mapwrap"><canvas id="map" role="img" aria-label="One column per layer, first to last, split by where its weights live; a token lights each layer as it crosses"></canvas><div id="tip"></div></div>
+      <div class="legend">
+        <span>One column is one layer, first to last.</span>
+        <span><i></i>experts the passing token used</span>
+        <span id="l-att" hidden><i style="background:var(--faint)"></i>layer with attention</span>
+      </div>
+    </section>
+    <div class="meters">
+      <section class="card meter"><span class="label">Writing</span><div class="big num"><span id="d-tps">–</span><small>tokens a second</small></div><canvas class="spark" id="sp-d"></canvas></section>
+      <section class="card meter"><span class="label">Reading the prompt</span><div class="big num"><span id="p-tps">–</span><small>tokens a second</small></div><canvas class="spark" id="sp-p"></canvas></section>
+      <section class="card meter"><span class="label">Where the speed comes from</span>
+        <div class="why">
+          <div><b>Experts found on the GPU</b><span>Flywheel keeps the ones in use there</span><b class="num" id="w-hit">–</b><div class="bar"><i id="w-hitbar" style="width:0"></i></div></div>
+          <div><b>Tokens per pass over the weights</b><span>RAD-1 checks its guesses in one pass</span><b class="num" id="w-pass">–</b></div>
+          <div><b>Prompt tokens not read again</b><span>Warm Start resumes where a prompt left off</span><b class="num" id="w-reuse">–</b></div>
+        </div>
+      </section>
+    </div>
+  </div>
+
+  <div class="view" id="v-requests">
+    <section class="card reqs" aria-label="Requests"><div class="pane-head">Requests<span id="r-busy"></span></div>
+      <div class="tablewrap"><table><thead><tr><th>Time</th><th>Request</th><th>Endpoint</th><th class="r">Prompt</th><th class="r">Reused</th><th class="r">Written</th><th class="r">Tokens a second</th><th class="r">Took</th></tr></thead><tbody id="r-full"></tbody></table></div>
+    </section>
+  </div>
+
+  <div class="view" id="v-chat">
+    <section class="card chat" aria-label="Chat">
+      <div class="pane-head">Chat<span id="c-model"></span></div>
+      <div id="log" aria-live="polite"><div class="empty"><b>Ask it something.</b>Every answer comes with its numbers, measured on this machine.</div></div>
+      <form id="ask"><textarea id="q" placeholder="Write a message" rows="1" aria-label="Message"></textarea><button class="primary" id="send">Send</button></form>
+    </section>
+  </div>
+</main>
+
+<dialog id="sheet" aria-labelledby="sh-title">
+  <h2 id="sh-title">Share what this machine measured</h2>
+  <p>The card is drawn here in your browser. Nothing is uploaded.</p>
+  <canvas id="card" width="1200" height="630"></canvas>
+  <div class="row">
+    <label><input type="checkbox" id="sh-dev" checked> Show the device name</label>
+    <button class="quiet" id="sh-copy">Copy as text</button>
+    <button class="primary" id="sh-save">Save the image</button>
+    <button class="quiet" id="sh-close">Close</button>
+  </div>
+</dialog>
+
+<script>
+"use strict";
+const $ = id => document.getElementById(id);
+const C = { gpu: "#d99a6c", ram: "#9d8db6", disk: "#3a3641", lit: "#fff3e6", ink: "#111113", cell: "#17171b" };
+const BAYER = [0, 8, 2, 10, 12, 4, 14, 6, 3, 11, 1, 9, 15, 7, 13, 5];
+const BPW = { F32: 32, F16: 16, BF16: 16, Q8_0: 8.5, Q6_K: 6.6, Q5_K: 5.5, Q5_0: 5.5, Q4_K: 4.5, Q4_0: 4.5, IQ4_NL: 4.5, IQ4_XS: 4.25, IQ3_S: 3.4, IQ3_XXS: 3.1, IQ2_S: 2.5, IQ2_XS: 2.3, IQ2_XXS: 2.1, IQ1_M: 1.75, IQ1_S: 1.56 };
+const PLACE = { gpu: "on the GPU", ram: "in memory", disk: "read from disk" };
+const reduced = matchMedia("(prefers-reduced-motion: reduce)").matches;
+
+const fmt = {
+  n: v => Math.round(v).toLocaleString("en-US"),
+  tps: v => v >= 100 ? Math.round(v).toLocaleString("en-US") : v.toFixed(1),
+  bytes: b => b >= 2 ** 30 ? (b / 2 ** 30).toFixed(b >= 10 * 2 ** 30 ? 1 : 2) + " GB" : b >= 2 ** 20 ? (b / 2 ** 20).toFixed(1) + " MB" : Math.max(1, Math.round(b / 1024)) + " KB",
+  count: v => v >= 1e9 ? (v / 1e9).toFixed(1) + "B" : v >= 1e6 ? (v / 1e6).toFixed(0) + "M" : v >= 1e3 ? (v / 1e3).toFixed(0) + "K" : String(v),
+  secs: ms => ms >= 1000 ? (ms / 1000).toFixed(1) + " s" : Math.round(ms) + " ms",
+  time: t => new Date(t).toLocaleTimeString("en-GB"),
+};
+
+const state = { model: null, demo: false, stats: null, requests: [], decode: [], prompt: [], lit: new Map(), band: new Map(), rects: [], pulses: [], nextPulse: 0, geo: null };
+
+/* A model shaped like a 35B mixture of experts, used when no server answers. */
+function sampleModel() {
+  const layers = [];
+  for (let i = 0; i < 40; i++) {
+    const attention = i % 4 === 3;
+    const place = Array.from({ length: 256 }, (_, e) => {
+      const hot = ((e * 37 + i * 11) % 256) / 256;
+      return hot < 0.2 ? "g" : hot < 0.86 ? "r" : "d";
+    }).join("");
+    layers.push({
+      kind: attention ? "attention" : "recurrent",
+      blocks: attention
+        ? [{ name: `blk.${i}.attn_q.weight`, role: "mixer", type: "Q6_K", dims: [2048, 8192], bytes: 13.8e6, place: "gpu" },
+           { name: `blk.${i}.attn_output.weight`, role: "mixer", type: "Q6_K", dims: [4096, 2048], bytes: 6.9e6, place: "gpu" },
+           { name: `blk.${i}.indexer.q_proj.weight`, role: "index", type: "BF16", dims: [2048, 512], bytes: 2.1e6, place: "gpu" }]
+        : [{ name: `blk.${i}.attn_qkv_gate.weight`, role: "mixer", type: "Q5_K", dims: [2048, 12288], bytes: 17.3e6, place: "gpu" },
+           { name: `blk.${i}.ssm_out.weight`, role: "mixer", type: "Q6_K", dims: [4096, 2048], bytes: 6.9e6, place: "gpu" }],
+      experts: { count: 256, used: 8, bytes: 942080, type: "IQ2_XS", place },
+      shared: { name: `blk.${i}.ffn_gate_shexp.weight`, role: "shared", type: "Q5_0", dims: [2048, 512], bytes: 2.2e6, place: "gpu" },
+    });
+  }
+  return {
+    name: "Qwen4 35B A3B", architecture: "qwen4exp", parameters: 56.4e9, bytes: 24.5 * 2 ** 30, context: 1048576, device: "a 6 GB graphics card",
+    layers,
+    globals: [
+      { name: "token_embd.weight", role: "embedding", type: "IQ4_NL", dims: [2048, 248320], bytes: 286e6, place: "ram" },
+      { name: "output.weight", role: "head", type: "Q6_K", dims: [2048, 248320], bytes: 417e6, place: "gpu" },
+      { name: "per_layer_token_embd.weight", role: "table", type: "IQ4_NL", dims: [128, 160003584], bytes: 11.52e9, place: "disk" },
+    ],
+  };
+}
+
+const born = Date.now();
+function sampleStats(t) {
+  const busy = Math.sin(t / 2300) > -0.35;
+  const decode = busy ? 15 + 3 * Math.sin(t / 900) + 2 * Math.sin(t / 310) : 0;
+  const active = {};
+  if (busy) for (let l = 0; l < 40; l++) active[l] = Array.from({ length: 8 }, (_, k) => (l * 13 + k * 29 + Math.floor(t / 420) * (k + 3)) % 256);
+  return { decode_tps: decode, prompt_tps: busy ? 102 + 9 * Math.sin(t / 700) : 0, busy: busy ? 1 : 0, slots: 1, hit_rate: 0.77, tokens_per_pass: 1.6, reused_tokens: 31968 + Math.floor((t - born) / 90), active };
+}
+
+function sampleRequests(now) {
+  return Array.from({ length: 14 }, (_, i) => {
+    const prompt = [8503, 8565, 412, 8598, 96, 1204][i % 6], cached = i % 3 ? Math.floor(prompt * 0.99) : 0, out = [62, 220, 644, 31, 128][i % 5];
+    return { time: now - i * 47000, id: "r_" + (1292 - i), endpoint: i % 4 ? "chat" : "completions", prompt, cached, output: out, tps: 13.2 + ((i * 7) % 9) / 3, ms: out / 14.1 * 1000 + (prompt - cached) * 9.8 };
+  });
+}
+
+async function getJson(path) {
+  const r = await fetch(path, { cache: "no-store" });
+  if (!r.ok) throw new Error(path + " answered " + r.status);
+  return r.json();
+}
+
+async function start() {
+  try { state.model = await getJson("/console/model"); }
+  catch {
+    state.model = sampleModel(); state.demo = true; $("demo").hidden = false;
+    for (let i = 90; i > 0; i--) { const s = sampleStats(Date.now() - i * 1000); state.decode.push(s.decode_tps); state.prompt.push(s.prompt_tps); }
+  }
+  const m = state.model;
+  $("m-name").textContent = $("h-name").textContent = m.name;
+  $("c-model").textContent = m.name;
+  document.title = m.name + " on Kinetic";
+  $("f-params").textContent = fmt.count(m.parameters);
+  $("f-size").textContent = fmt.bytes(m.bytes);
+  $("f-ctx").textContent = fmt.count(m.context);
+  fillLives();
+  resize();
+  tick();
+  setInterval(tick, 1000);
+  if (!reduced) requestAnimationFrame(frame);
+}
+
+async function tick() {
+  const now = Date.now();
+  try {
+    if (state.demo) throw 0;
+    state.stats = await getJson("/console/stats");
+    state.requests = await getJson("/console/requests");
+  } catch {
+    state.stats = sampleStats(now);
+    state.requests = sampleRequests(now);
+  }
+  const s = state.stats;
+  push(state.decode, s.decode_tps); push(state.prompt, s.prompt_tps);
+  if (s.decode_tps) $("d-tps").textContent = fmt.tps(s.decode_tps);
+  if (s.prompt_tps) $("p-tps").textContent = fmt.tps(s.prompt_tps);
+  $("dot").classList.toggle("idle", !s.busy);
+  $("m-state").textContent = s.busy ? "answering" : "ready";
+  $("w-hit").textContent = s.hit_rate == null ? "–" : Math.round(s.hit_rate * 100) + "%";
+  $("w-hitbar").style.width = (s.hit_rate || 0) * 100 + "%";
+  $("w-pass").textContent = s.tokens_per_pass == null ? "–" : s.tokens_per_pass.toFixed(1);
+  $("w-reuse").textContent = s.reused_tokens == null ? "–" : fmt.n(s.reused_tokens);
+  $("r-busy").textContent = (s.busy ? s.busy + " of " + s.slots + " busy" : "idle") + " · " + state.requests.length + " shown";
+  spark($("sp-d"), state.decode, C.gpu); spark($("sp-p"), state.prompt, C.ram);
+  $("n-req").textContent = state.requests.length || "";
+  fillRequests();
+  if (reduced) drawMap();
+}
+const push = (a, v) => { a.push(v || 0); if (a.length > 90) a.shift(); };
+
+/* Where each layer lives. Bytes per place for one layer, and for the whole model. */
+function shares(l) {
+  const b = { gpu: 0, ram: 0, disk: 0 }, n = { gpu: 0, ram: 0, disk: 0 };
+  for (const t of [...l.blocks, l.shared, l.ffn].filter(Boolean)) b[t.place] += t.bytes;
+  if (l.experts) for (const c of l.experts.place) { const p = c === "g" ? "gpu" : c === "r" ? "ram" : "disk"; b[p] += l.experts.bytes; n[p]++; }
+  return { b, n, total: b.gpu + b.ram + b.disk };
+}
+function fillLives() {
+  const m = state.model, sum = { gpu: 0, ram: 0, disk: 0 };
+  state.shares = m.layers.map(shares);
+  for (const s of state.shares) for (const p in sum) sum[p] += s.b[p];
+  for (const g of m.globals) sum[g.place] += g.bytes;
+  for (const p in sum) { $("b-" + p).style.flex = sum[p] + " 0 0"; $("b-" + p).hidden = !sum[p]; $("k-" + p).textContent = fmt.bytes(sum[p]); }
+  $("l-att").hidden = !m.layers.some(l => l.kind === "attention") || m.layers.every(l => l.kind === "attention");
+}
+
+/* A token crosses the model: each layer it reaches lifts for a moment and shows the experts it picked. */
+function pickExperts(layer, seed) {
+  const live = state.stats && state.stats.active && state.stats.active[layer];
+  if (live && !state.demo) return live;
+  const e = state.model.layers[layer].experts; if (!e) return [];
+  return Array.from({ length: e.used }, (_, k) => {
+    const h = (Math.imul(seed, 2654435761) + layer * 40503 + k * 9973) >>> 0;
+    const hot = (h % 100) < 77, want = hot ? "g" : "r";
+    for (let i = 0, at = (h >>> 8) % e.count; i < e.count; i++, at = (at + 1) % e.count) if (e.place[at] === want) return at;
+    return (h >>> 8) % e.count;
+  });
+}
+function advance(now) {
+  const s = state.stats, tps = s ? s.decode_tps : 0;
+  if (tps > 0 && now >= state.nextPulse) { state.pulses.push({ t0: now, at: -1, seed: Math.floor(now) }); state.nextPulse = now + 1000 / Math.min(tps, 1.2); }
+  const L = state.model.layers.length, span = 1700;
+  state.pulses = state.pulses.filter(p => {
+    const reach = Math.min(L - 1, Math.floor((now - p.t0) / span * L));
+    for (let l = p.at + 1; l <= reach; l++) { state.band.set(l, now); for (const e of pickExperts(l, p.seed)) state.lit.set(l + ":" + e, now); }
+    p.at = reach;
+    return now - p.t0 < span + 200;
+  });
+}
+function rounded(g, x, y, w, h, r) { g.beginPath(); g.roundRect(x, y, w, h, Math.min(r, w / 2, h / 2)); }
+function drawMap() {
+  const cv = $("map"), g = cv.getContext("2d"), now = performance.now(), q = state.geo;
+  if (!q) return;
+  g.setTransform(q.dpr, 0, 0, q.dpr, 0, 0);
+  g.clearRect(0, 0, q.W, q.H);
+  if (!reduced) advance(now);
+  const m = state.model, order = ["gpu", "ram", "disk"], color = { gpu: C.gpu, ram: C.ram, disk: C.disk };
+  m.layers.forEach((l, i) => {
+    const s = state.shares[i], x = q.x0 + i * (q.w + q.gap), h = q.h * (0.55 + 0.45 * s.total / q.max), y = q.top + q.h - h;
+    const seen = state.band.get(i), lift = seen ? Math.max(0, 1 - (now - seen) / 520) : 0;
+    g.save(); rounded(g, x, y - lift * 4, q.w, h, 7); g.clip();
+    let at = y - lift * 4; const spans = {};
+    for (const p of order) {
+      if (!s.b[p]) continue;
+      const part = h * s.b[p] / s.total;
+      g.fillStyle = color[p]; g.globalAlpha = p === "ram" ? 0.62 : 1; g.fillRect(x, at, q.w, part - 2);
+      spans[p] = [at, part - 2]; at += part;
+    }
+    g.globalAlpha = 1;
+    if (lift > 0) { g.globalAlpha = lift * 0.22; g.fillStyle = "#fff"; g.fillRect(x, y - 6, q.w, h + 6); g.globalAlpha = 1; }
+    if (l.experts) for (let k = 0; k < l.experts.count; k++) {
+      const t = state.lit.get(i + ":" + k); if (!t) continue;
+      const glow = 1 - (now - t) / 1300; if (glow <= 0) { state.lit.delete(i + ":" + k); continue; }
+      const p = l.experts.place[k] === "g" ? "gpu" : l.experts.place[k] === "r" ? "ram" : "disk", sp = spans[p]; if (!sp) continue;
+      const hx = ((k * 2654435761) >>> 0) / 4294967296, hy = ((k * 40503 + 977) % 997) / 997;
+      g.globalAlpha = glow; g.fillStyle = C.lit;
+      g.beginPath(); g.arc(x + 4 + hx * (q.w - 8), sp[0] + 4 + hy * Math.max(0, sp[1] - 8), 2.2, 0, 7); g.fill();
+    }
+    g.restore(); g.globalAlpha = 1;
+    if (l.kind === "attention" && !$("l-att").hidden) { g.fillStyle = "#6b6672"; g.beginPath(); g.arc(x + q.w / 2, q.top + q.h + 10, 2, 0, 7); g.fill(); }
+  });
+}
+function frame() { drawMap(); requestAnimationFrame(frame); }
+
+function resize() {
+  const cv = $("map"), box = cv.parentElement.getBoundingClientRect(), dpr = Math.min(2, devicePixelRatio || 1);
+  const W = Math.max(200, Math.floor(box.width)), H = Math.max(120, Math.floor(box.height));
+  cv.width = W * dpr; cv.height = H * dpr;
+  const L = state.model.layers.length, gap = Math.max(2, Math.min(7, Math.floor(W / L / 4)));
+  const w = (W - (L - 1) * gap) / L;
+  state.geo = { W, H, dpr, gap, w, x0: 0, top: 8, h: H - 26, max: Math.max(...state.shares.map(s => s.total)) };
+  drawMap();
+  for (const id of ["sp-d", "sp-p"]) { const s = $(id); s.width = s.clientWidth; s.height = s.clientHeight; }
+}
+addEventListener("resize", resize);
+
+$("map").addEventListener("mousemove", ev => {
+  const b = ev.currentTarget.getBoundingClientRect(), q = state.geo, tip = $("tip");
+  const i = Math.floor((ev.clientX - b.left) / (q.w + q.gap)), l = state.model.layers[i];
+  if (!l) { tip.style.display = "none"; return; }
+  const s = state.shares[i], lines = [];
+  if (l.experts) lines.push(`${l.experts.count} experts, ${l.experts.used} run for each token`, `${s.n.gpu} on the GPU, ${s.n.ram} in memory` + (s.n.disk ? `, ${s.n.disk} on disk` : ""));
+  lines.push(`${fmt.bytes(s.total)} in all, ${fmt.bytes(s.b.gpu)} of it on the GPU`);
+  tip.innerHTML = ""; const head = document.createElement("b");
+  head.textContent = `layer ${i + 1} of ${state.model.layers.length}` + (l.kind === "attention" ? ", attention" : l.kind === "recurrent" ? ", recurrent" : ""); tip.append(head);
+  for (const t of lines) { const e = document.createElement("span"); e.textContent = t; tip.append(e, document.createElement("br")); }
+  tip.style.display = "block";
+  tip.style.left = Math.max(0, Math.min(b.width - 290, ev.clientX - b.left + 14)) + "px";
+  tip.style.top = Math.max(0, ev.clientY - b.top - 70) + "px";
+});
+$("map").addEventListener("mouseleave", () => { $("tip").style.display = "none"; });
+
+function spark(cv, data, color) {
+  const g = cv.getContext("2d"), W = cv.width, H = cv.height;
+  g.clearRect(0, 0, W, H);
+  if (!W || data.length < 2) return;
+  const max = Math.max(1, ...data) * 1.15, step = W / 89, x = i => W - (data.length - 1 - i) * step, y = v => H - 2 - (v / max) * (H - 6);
+  g.strokeStyle = "#26262b"; g.lineWidth = 1;
+  for (const f of [0.33, 0.66]) { g.beginPath(); g.moveTo(0, H * f); g.lineTo(W, H * f); g.stroke(); }
+  g.beginPath(); data.forEach((v, i) => i ? g.lineTo(x(i), y(v)) : g.moveTo(x(i), y(v)));
+  g.strokeStyle = color; g.lineWidth = 1.5; g.stroke();
+  if (data.length > 8) { g.lineTo(W, H); g.lineTo(x(0), H); g.closePath(); g.globalAlpha = 0.14; g.fillStyle = color; g.fill(); g.globalAlpha = 1; }
+  g.beginPath(); g.arc(W - 3, y(data[data.length - 1]), 3, 0, 7); g.fillStyle = color; g.fill();
+}
+
+function cells(tr, values, right) {
+  values.forEach((v, i) => { const td = document.createElement("td"); td.textContent = v; if (right.includes(i)) td.className = "r num"; tr.append(td); });
+  return tr;
+}
+function fillRequests() {
+  $("r-full").replaceChildren(...state.requests.map(r => cells(document.createElement("tr"), [fmt.time(r.time), r.id, r.endpoint, fmt.n(r.prompt), fmt.n(r.cached), fmt.n(r.output), fmt.tps(r.tps), fmt.secs(r.ms)], [3, 4, 5, 6, 7])));
+}
+
+for (const b of document.querySelectorAll("nav button")) b.addEventListener("click", () => {
+  for (const o of document.querySelectorAll("nav button")) o.setAttribute("aria-current", o === b);
+  for (const v of document.querySelectorAll(".view")) v.classList.toggle("on", v.id === "v-" + b.dataset.view);
+  if (b.dataset.view === "dashboard") resize();
+  if (b.dataset.view === "chat") $("q").focus();
+});
+
+/* Chat: the server's own OpenAI endpoint, streamed. */
+const history = [];
+function bubble(cls, text) {
+  const log = $("log"); log.querySelector(".empty")?.remove();
+  const d = document.createElement("div"); d.className = "msg " + cls; d.textContent = text; log.append(d); log.scrollTop = log.scrollHeight; return d;
+}
+async function ask(text) {
+  history.push({ role: "user", content: text }); bubble("me", text);
+  const out = bubble("it", ""), t0 = performance.now(); let first = 0, n = 0, said = "";
+  const add = piece => { if (!first) first = performance.now(); n++; said += piece; out.textContent = said; $("log").scrollTop = 1e9; };
+  try {
+    if (state.demo) {
+      const words = "This page is showing sample data, so this answer is a sample too. Start kinetic serve with a model and open the address it prints: the map, the numbers and this chat then come from your own machine.".split(" ");
+      for (const w of words) { await new Promise(r => setTimeout(r, 55)); add(w + " "); }
+    } else {
+      const r = await fetch("/v1/chat/completions", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ messages: history, stream: true }) });
+      if (!r.ok) throw new Error("the server answered " + r.status);
+      const reader = r.body.getReader(), dec = new TextDecoder(); let buf = "";
+      for (;;) {
+        const { done, value } = await reader.read(); if (done) break;
+        buf += dec.decode(value, { stream: true });
+        const lines = buf.split("\n"); buf = lines.pop();
+        for (const line of lines) {
+          if (!line.startsWith("data: ") || line === "data: [DONE]") continue;
+          const piece = JSON.parse(line.slice(6)).choices?.[0]?.delta?.content;
+          if (piece) add(piece);
+        }
+      }
+    }
+    history.push({ role: "assistant", content: said });
+    const end = performance.now(), secs = Math.max(0.001, (end - (first || end)) / 1000);
+    const meta = document.createElement("span"); meta.className = "meta";
+    meta.textContent = `${n} pieces · ${fmt.tps(n / secs)} a second · first after ${fmt.secs((first || end) - t0)}`;
+    out.append(meta);
+  } catch (e) {
+    out.textContent = "No answer: " + e.message + ". Check that kinetic serve is still running.";
+  }
+}
+$("ask").addEventListener("submit", ev => { ev.preventDefault(); const q = $("q"), text = q.value.trim(); if (!text) return; q.value = ""; ask(text); });
+$("q").addEventListener("keydown", ev => { if (ev.key === "Enter" && !ev.shiftKey) { ev.preventDefault(); $("ask").requestSubmit(); } });
+
+/* The share card: drawn here, saved or copied by the person, never sent anywhere. */
+const logo = new Image(); logo.src = "kinetic.svg";
+function best(a) { return a.length ? Math.max(...a) : 0; }
+function shareText() {
+  const m = state.model, s = state.stats || {};
+  return `${m.name} on Kinetic` + ($("sh-dev").checked && m.device ? `, ${m.device}` : "") + `: ${fmt.tps(best(state.decode))} tokens a second writing, ${fmt.tps(best(state.prompt))} reading` + (s.hit_rate != null ? `, ${Math.round(s.hit_rate * 100)}% of experts on the GPU` : "") + ".";
+}
+function drawCard() {
+  const cv = $("card"), g = cv.getContext("2d"), m = state.model, s = state.stats || {};
+  g.fillStyle = C.cell; g.fillRect(0, 0, 1200, 630);
+  if (logo.complete && logo.naturalWidth) g.drawImage(logo, 52, 44, 238, 60);
+  g.fillStyle = "#f1f0f3"; g.font = "560 64px Manrope, sans-serif"; g.textBaseline = "alphabetic";
+  g.fillText(m.name, 64, 200);
+  g.fillStyle = C.gpu; g.font = "italic 400 60px 'Instrument Serif', serif"; g.fillText("as it runs.", 64, 262);
+  const stat = (x, big, small) => { g.fillStyle = "#f1f0f3"; g.font = "400 92px 'Geist Mono', monospace"; g.fillText(big, x, 430); g.fillStyle = "#a79fb1"; g.font = "400 24px Manrope, sans-serif"; g.fillText(small, x, 470); };
+  stat(64, fmt.tps(best(state.decode)), "tokens a second, writing");
+  stat(520, fmt.tps(best(state.prompt)), "tokens a second, reading");
+  if (s.hit_rate != null) stat(930, Math.round(s.hit_rate * 100) + "%", "experts on the GPU");
+  g.fillStyle = "#a79fb1"; g.font = "400 24px Manrope, sans-serif";
+  const dev = $("sh-dev").checked && m.device ? m.device + " · " : "";
+  g.fillText(dev + fmt.bytes(m.bytes) + " file · " + fmt.count(m.context) + " token window" + (state.demo ? " · sample data" : ""), 64, 548);
+  g.fillStyle = "#6b6672"; g.fillText("Measured on this machine.", 64, 584);
+
+}
+$("share").addEventListener("click", () => { drawCard(); $("sheet").showModal(); });
+$("sh-dev").addEventListener("change", drawCard);
+$("sh-close").addEventListener("click", () => $("sheet").close());
+$("sh-save").addEventListener("click", () => { const a = document.createElement("a"); a.download = "kinetic-result.png"; a.href = $("card").toDataURL("image/png"); a.click(); });
+$("sh-copy").addEventListener("click", async ev => { await navigator.clipboard.writeText(shareText()); ev.target.textContent = "Copied"; setTimeout(() => ev.target.textContent = "Copy as text", 1400); });
+
+document.fonts.ready.then(start);
+</script>
+</body>
+</html>
