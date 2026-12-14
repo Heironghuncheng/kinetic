@@ -214,9 +214,9 @@ extern "C" __global__ void attn_prepare(AttnArgs a) {
 // own running max, weight sum and weighted values; the streams are merged in
 // order at the end. One step loads a position of every stream, so a warp has
 // ATTN_STREAMS rows in flight and its score reductions overlap.
-template <unsigned E, unsigned G, bool QK, bool QV>
+template <unsigned E, unsigned HD, unsigned G, bool QK, bool QV>
 __device__ __forceinline__ void attn_chunk_one(const AttnArgs& a, unsigned t, unsigned h0, unsigned c) {
-    constexpr unsigned HD = E * WARP, S = ATTN_STREAMS;
+    constexpr unsigned S = ATTN_STREAMS;
     const unsigned kvh = h0 / (a.n_head / a.n_head_kv);
     const unsigned pos = a.batch[0] + t;
     const unsigned start = attn_start(a, pos);
@@ -224,13 +224,24 @@ __device__ __forceinline__ void attn_chunk_one(const AttnArgs& a, unsigned t, un
     const unsigned lo = max(chunk * ATTN_CHUNK, start), hi = min(chunk * ATTN_CHUNK + ATTN_CHUNK, pos + 1);
 
     const unsigned lane = threadIdx.x % WARP;
+    const bool active = lane * E < HD;
     const unsigned kv_dim = a.n_head_kv * HD;
     float q[G][E], acc[S][G][E], m[S][G], l[S][G];
 #pragma unroll
     for (unsigned g = 0; g < G; ++g) {
-        const float* qp = a.q + t * a.q_stride + (h0 + g) * a.q_head_stride + lane * E;
+        const float* qp = HD == E * WARP || active
+                              ? a.q + t * a.q_stride + (h0 + g) * a.q_head_stride + lane * E
+                              : nullptr;
 #pragma unroll
-        for (unsigned e = 0; e < E; ++e) q[g][e] = qp[e];
+        for (unsigned e = 0; e < E; ++e) {
+            if constexpr (HD != E * WARP) {
+                if (!active) {
+                    q[g][e] = 0.0f;
+                    continue;
+                }
+            }
+            q[g][e] = qp[e];
+        }
 #pragma unroll
         for (unsigned w = 0; w < S; ++w) {
 #pragma unroll
@@ -245,6 +256,13 @@ __device__ __forceinline__ void attn_chunk_one(const AttnArgs& a, unsigned t, un
         AttnRow<E, QV> vh[S];
 #pragma unroll
         for (unsigned w = 0; w < S; ++w) {
+            if constexpr (HD != E * WARP) {
+                if (!active) {
+                    kh[w] = {};
+                    vh[w] = {};
+                    continue;
+                }
+            }
             const unsigned p = p0 + w < hi ? p0 + w : lo;
             const size_t at = static_cast<size_t>(attn_slot(a, p)) * kv_dim + col;
             kh[w].load(a.k_cache, a.k_scale, at);
@@ -288,6 +306,9 @@ __device__ __forceinline__ void attn_chunk_one(const AttnArgs& a, unsigned t, un
         }
     }
 
+    if constexpr (HD != E * WARP) {
+        if (!active) return;
+    }
 #pragma unroll
     for (unsigned g = 0; g < G; ++g) {
         float mx = m[0][g];
@@ -313,12 +334,12 @@ __device__ __forceinline__ void attn_chunk_one(const AttnArgs& a, unsigned t, un
     }
 }
 
-// Lanes own E = head_dim / 32 consecutive elements of a head. A block takes
+// Active lanes own E consecutive elements of a head. A block takes
 // G query heads of one KV group, so each key and value is read once for all
 // of them, and each of its warps the chunks warp + ATTN_WARPS * y,
 // warp + ATTN_WARPS * (y + gridDim.y), ...; every head's arithmetic is the
 // same whatever G and the grid.
-template <unsigned E, unsigned G, bool QK, bool QV>
+template <unsigned E, unsigned HD, unsigned G, bool QK, bool QV>
 __device__ __forceinline__ void attn_chunk_impl(const AttnArgs& a) {
     const unsigned blocks = a.n_head / G;
     const unsigned t = blockIdx.x / blocks, h0 = blockIdx.x % blocks * G;
@@ -327,39 +348,47 @@ __device__ __forceinline__ void attn_chunk_impl(const AttnArgs& a) {
     const unsigned first = attn_start(a, pos) / ATTN_CHUNK, last = pos / ATTN_CHUNK;
     for (unsigned c = blockIdx.y * ATTN_WARPS + threadIdx.x / WARP; first + c <= last;
          c += gridDim.y * ATTN_WARPS)
-        attn_chunk_one<E, G, QK, QV>(a, t, h0, c);
+        attn_chunk_one<E, HD, G, QK, QV>(a, t, h0, c);
 }
 
 template <unsigned G, bool QK, bool QV>
 __device__ __forceinline__ void attn_chunk_dispatch(const AttnArgs& a) {
     switch (a.head_dim) {
-        case 64: attn_chunk_impl<2, G, QK, QV>(a); break;
-        case 128: attn_chunk_impl<4, G, QK, QV>(a); break;
-        case 256: attn_chunk_impl<8, G, QK, QV>(a); break;
-        default: attn_chunk_impl<16, G, QK, QV>(a); break;
+        case 64: attn_chunk_impl<2, 2 * WARP, G, QK, QV>(a); break;
+        case 128: attn_chunk_impl<4, 4 * WARP, G, QK, QV>(a); break;
+        case 256: attn_chunk_impl<8, 8 * WARP, G, QK, QV>(a); break;
+        default: attn_chunk_impl<16, 16 * WARP, G, QK, QV>(a); break;
     }
+}
+
+template <unsigned G, bool QK, bool QV>
+__device__ __forceinline__ void attn_chunk_96_dispatch(const AttnArgs& a) {
+    attn_chunk_impl<4, 96, G, QK, QV>(a);
 }
 
 // grid (tokens * n_head / G, up to max_chunks / ATTN_WARPS), block
 // 32 * ATTN_WARPS; G divides the query heads per KV head.
-#define ATTN_CHUNK_KERNEL(G)                                                         \
-    extern "C" __global__ void attn_chunk_##G(AttnArgs a) {                          \
-        if (a.k_scale && a.v_scale) attn_chunk_dispatch<G, true, true>(a);           \
-        else if (a.k_scale) attn_chunk_dispatch<G, true, false>(a);                  \
-        else if (a.v_scale) attn_chunk_dispatch<G, false, true>(a);                  \
-        else attn_chunk_dispatch<G, false, false>(a);                                \
+#define ATTN_CHUNK_KERNEL(NAME, G, DISPATCH)                                  \
+    extern "C" __global__ void NAME(AttnArgs a) {                             \
+        if (a.k_scale && a.v_scale) DISPATCH<G, true, true>(a);                \
+        else if (a.k_scale) DISPATCH<G, true, false>(a);                       \
+        else if (a.v_scale) DISPATCH<G, false, true>(a);                       \
+        else DISPATCH<G, false, false>(a);                                     \
     }
 
-ATTN_CHUNK_KERNEL(1)
-ATTN_CHUNK_KERNEL(2)
+ATTN_CHUNK_KERNEL(attn_chunk_1, 1, attn_chunk_dispatch)
+ATTN_CHUNK_KERNEL(attn_chunk_2, 2, attn_chunk_dispatch)
+ATTN_CHUNK_KERNEL(attn_chunk_96_1, 1, attn_chunk_96_dispatch)
+ATTN_CHUNK_KERNEL(attn_chunk_96_2, 2, attn_chunk_96_dispatch)
 
 constexpr unsigned ATTN_COMBINE_THREADS = 64;
 
-// grid (tokens * n_head, head_dim / ATTN_COMBINE_THREADS), block
+// grid (tokens * n_head, head_dim / ATTN_COMBINE_THREADS rounded up for 96), block
 // ATTN_COMBINE_THREADS. The chunks are summed in order; their weights are
 // staged in shared memory a tile at a time so the loads of the weighted
 // values run ahead of the sums.
-extern "C" __global__ void attn_combine(AttnArgs a) {
+template <bool TAIL>
+__device__ __forceinline__ void attn_combine_impl(const AttnArgs& a) {
     constexpr unsigned T = ATTN_COMBINE_THREADS;
     __shared__ float weights[T], sums[T], maxes[T / WARP];
     const unsigned th = blockIdx.x, t = th / a.n_head, h = th % a.n_head;
@@ -387,20 +416,33 @@ extern "C" __global__ void attn_combine(AttnArgs a) {
             sums[threadIdx.x] = part[1];
         }
         __syncthreads();
-        const unsigned n = min(T, chunks - c0);
-        const float* values = p + c0 * (hd + 2) + 2 + i;
+        if (!TAIL || i < hd) {
+            const unsigned n = min(T, chunks - c0);
+            const float* values = p + c0 * (hd + 2) + 2 + i;
 #pragma unroll 16
-        for (unsigned c = 0; c < n; ++c) {
-            sum = fmaf(sums[c], weights[c], sum);
-            o = fmaf(values[c * (hd + 2)], weights[c], o);
+            for (unsigned c = 0; c < n; ++c) {
+                sum = fmaf(sums[c], weights[c], sum);
+                o = fmaf(values[c * (hd + 2)], weights[c], o);
+            }
         }
         __syncthreads();
+    }
+    if constexpr (TAIL) {
+        if (i >= hd) return;
     }
     o /= sum;
     const float gate = a.interleaved_gate
                            ? a.q[t * a.q_stride + h * a.q_head_stride + hd + i]
                            : a.head_gate ? a.head_gate[t * a.n_head + h] : CUDART_INF_F;
     a.out.put(static_cast<size_t>(t) * a.n_head * hd + h * hd + i, o * sigmoid(gate));
+}
+
+extern "C" __global__ void attn_combine(AttnArgs a) {
+    attn_combine_impl<false>(a);
+}
+
+extern "C" __global__ void attn_combine_96(AttnArgs a) {
+    attn_combine_impl<true>(a);
 }
 
 // grid (tokens, kv_dim / blockDim): copies the cache entries of the batch's

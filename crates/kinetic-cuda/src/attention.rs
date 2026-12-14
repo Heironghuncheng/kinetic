@@ -62,7 +62,7 @@ pub(crate) fn flash_shared(hd: usize) -> u32 {
 pub struct AttentionShape {
     pub n_head: usize,
     pub n_head_kv: usize,
-    /// 64, 128, 256 or 512.
+    /// 64, 96, 128, 256 or 512.
     pub head_dim: usize,
     /// Leading values of each head that rotate.
     pub rope_dims: usize,
@@ -126,7 +126,7 @@ impl AttentionShape {
     }
 
     fn check(&self) -> Result<()> {
-        let ok = matches!(self.head_dim, 64 | 128 | 256 | 512)
+        let ok = matches!(self.head_dim, 64 | 96 | 128 | 256 | 512)
             && self.n_head_kv > 0
             && self.n_head.is_multiple_of(self.n_head_kv)
             && self.rope_dims.is_multiple_of(2)
@@ -171,8 +171,8 @@ pub struct AttentionIo<'a> {
     pub v: &'a DeviceBuffer<f32>,
     /// One gate value per head and token, for layers without interleaved gates.
     pub head_gate: Option<&'a DeviceBuffer<f32>>,
-    /// At least [`AttentionShape::scratch_len`] values; batches of more than
-    /// [`MAX_BATCH`] tokens use none.
+    /// Unused by flash and tile attention. Chunk attention needs
+    /// [`AttentionShape::scratch_len`] values for `min(batch.len(), MAX_BATCH)` tokens.
     pub scratch: &'a mut DeviceBuffer<f32>,
     pub out: &'a mut GemvInput,
 }
@@ -452,11 +452,10 @@ impl Kernels {
     /// Batches of more than [`MAX_BATCH`] tokens run flash-style without
     /// scratch, on tensor cores as accurate as f32 arithmetic and without
     /// them in f32, but summed in another order, so their results differ
-    /// slightly from smaller batches. Without tensor cores, heads of 64
-    /// store every key and value first, then attend [`MAX_BATCH`] queries at
-    /// a time, with the scratch and results of smaller batches. They need
-    /// [`Kernels::large_batches`]. A windowed
-    /// cache must hold the window and the batch.
+    /// slightly from smaller batches. Heads of 96, and heads of 64 without
+    /// tensor cores, store every key and value first, then attend
+    /// [`MAX_BATCH`] queries at a time, with the scratch and results of
+    /// smaller batches. A windowed cache must hold the window and the batch.
     pub fn attention(
         &self,
         params: AttentionParams,
@@ -520,7 +519,7 @@ impl Kernels {
                 )));
             }
         }
-        let flash = n > MAX_BATCH && self.attn_flash.is_some();
+        let flash = n > MAX_BATCH && FLASH_HEADS.contains(&hd) && self.attn_flash.is_some();
         let tile = (n > MAX_BATCH && TILE_HEADS.contains(&hd))
             .then_some(self.attn_tile.as_ref())
             .flatten();
@@ -633,6 +632,15 @@ impl Kernels {
             // Every key and value is stored; each step of queries attends as
             // a batch of its own would, sharing the scratch.
             let (q, gate, out, grid_at) = (args.q, args.head_gate, args.out, args.grid);
+            let (chunk, combine, combine_cols) = if hd == 96 {
+                (
+                    &self.attn_chunk_96,
+                    &self.attn_combine_96,
+                    hd.div_ceil(COMBINE_THREADS),
+                )
+            } else {
+                (&self.attn_chunk, &self.attn_combine, hd / COMBINE_THREADS)
+            };
             for first in (0..n as usize).step_by(MAX_BATCH) {
                 let m = (n as usize - first).min(MAX_BATCH) as u32;
                 if first > 0 {
@@ -647,7 +655,7 @@ impl Kernels {
                     }
                 }
                 launch_struct(
-                    &self.attn_chunk[usize::from(pair)],
+                    &chunk[usize::from(pair)],
                     grid(
                         [m * heads / (1 + u32::from(pair)), chunks, 1],
                         32 * CHUNK_WARPS,
@@ -656,11 +664,8 @@ impl Kernels {
                     &args,
                 )?;
                 launch_struct(
-                    &self.attn_combine,
-                    grid(
-                        [m * heads, (hd / COMBINE_THREADS) as u32, 1],
-                        COMBINE_THREADS as u32,
-                    ),
+                    combine,
+                    grid([m * heads, combine_cols as u32, 1], COMBINE_THREADS as u32),
                     stream,
                     &args,
                 )?;

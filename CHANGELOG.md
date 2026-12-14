@@ -10,6 +10,7 @@ the rules in [Versioning](https://veloresearch.github.io/kinetic/versioning.html
 
 - Microsoft Phi-3 Mini 4K Instruct (`phi3`) on the CPU, tested with
   Microsoft's Q4_K_M GGUF. The 128K variant is not supported.
+- Microsoft Phi-3 Mini 4K Instruct (`phi3`) on CUDA.
 
 ### Devices
 
