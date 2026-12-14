@@ -167,8 +167,7 @@ impl CudaExperts {
         let (k, stream) = (&gpu.kernels, &gpu.stream);
         let moe = &off.moes[l];
         let (d, g) = (moe.router.cols, self.gates.rows());
-        let ty = form::device_type(moe.gate.ty);
-        quantize(k, ty, h, n, d, &mut work.hq, &mut work.hd, stream)?;
+        quantize_input(k, moe, h, n, work, stream)?;
         // SAFETY: the host reads the buffer only after `work.ready`, which
         // [`CudaExperts::finish`] records next.
         unsafe {
@@ -279,8 +278,7 @@ impl CudaExperts {
         let moe = &off.moes[l];
         let (d, picks_per) = (moe.router.cols, moe.n_used);
         let a = n * picks_per;
-        let ty = form::device_type(moe.gate.ty);
-        quantize(k, ty, h, n, d, &mut work.hq, &mut work.hd, stream)?;
+        quantize_input(k, moe, h, n, work, stream)?;
         let routing = Routing {
             gates: &work.gates,
             tokens: n,
@@ -369,39 +367,73 @@ impl CudaExperts {
         let (k, stream) = (&gpu.kernels, &gpu.stream);
         let moe = &off.moes[l];
         let layout = off.layouts[l];
-        let product = |first_group, n_groups, gated: bool| ExpertProduct {
-            ty: form::device_type(if gated { moe.gate.ty } else { moe.down.ty }),
-            groups: &work.groups,
-            first_group,
-            n_groups,
-            assignments,
-            inputs: gated.then_some(&work.inputs),
-            first: if gated { 0 } else { layout.gate + layout.up },
-            second: gated.then_some(layout.gate),
-            rows: if gated { moe.gate.rows } else { moe.down.rows },
-            cols: if gated { moe.gate.cols } else { moe.down.cols },
-            situ: match moe.glu {
-                Glu::Silu => None,
-                Glu::Situ { beta, linear } => Some((beta, linear)),
-                Glu::Gelu => unreachable!("GELU experts are refused at upload"),
-            },
-            scales: (layout.scales > 0).then_some((
-                layout.gate + layout.up + layout.down,
-                if gated { 0 } else { 2 },
-            )),
-            most,
+        let situ = match moe.glu {
+            Glu::Silu => None,
+            Glu::Situ { beta, linear } => Some((beta, linear)),
+            Glu::Gelu => unreachable!("GELU experts are refused at upload"),
+        };
+        let product = |first_group, n_groups, which: Product| {
+            let (m, first, scale) = match which {
+                Product::GateUp | Product::Gate => (&moe.gate, 0, 0),
+                Product::Up => (&moe.up, layout.gate, 1),
+                Product::Down => (&moe.down, layout.gate + layout.up, 2),
+            };
+            ExpertProduct {
+                ty: form::device_type(m.ty),
+                groups: &work.groups,
+                first_group,
+                n_groups,
+                assignments,
+                inputs: (which != Product::Down).then_some(&work.inputs),
+                first,
+                second: (which == Product::GateUp).then_some(layout.gate),
+                rows: m.rows,
+                cols: m.cols,
+                situ,
+                scales: (layout.scales > 0)
+                    .then_some((layout.gate + layout.up + layout.down, scale)),
+                most,
+            }
         };
         let hq = Q8kRows {
             qs: &work.hq,
             ds: &work.hd,
         };
+        let up_input = match reads_alike(moe) {
+            true => &hq,
+            false => &Q8kRows {
+                qs: &work.upq,
+                ds: &work.upd,
+            },
+        };
+        let apart = runs_apart(moe);
         for &(arena, first, n) in parts {
-            let p = product(first, n, true);
             // SAFETY: every group's slot, of this layer's pool or of the
             // transit slots, holds, or is queued earlier on this stream to
             // receive, this layer's expert in `layout`; inputs are tokens
             // of the batch.
-            unsafe { k.moe_product(&p, arena, &off.tables, &hq, &mut work.act, stream)? };
+            unsafe {
+                if apart {
+                    let (gate, up) = (
+                        product(first, n, Product::Gate),
+                        product(first, n, Product::Up),
+                    );
+                    k.moe_product(&gate, arena, &off.tables, &hq, &mut work.act, stream)?;
+                    k.moe_product(&up, arena, &off.tables, up_input, &mut work.up, stream)?;
+                } else {
+                    let p = product(first, n, Product::GateUp);
+                    k.moe_product(&p, arena, &off.tables, &hq, &mut work.act, stream)?;
+                }
+            }
+        }
+        if apart {
+            k.moe_glu(
+                &mut work.act,
+                &work.up,
+                assignments * moe.gate.rows,
+                situ,
+                stream,
+            )?;
         }
         quantize(
             k,
@@ -418,7 +450,7 @@ impl CudaExperts {
             ds: &work.actd,
         };
         for &(arena, first, n) in parts {
-            let p = product(first, n, false);
+            let p = product(first, n, Product::Down);
             // SAFETY: as above; assignment `a` reads activation row `a`.
             unsafe { k.moe_product(&p, arena, &off.tables, &act, &mut work.out, stream)? };
         }
@@ -426,11 +458,52 @@ impl CudaExperts {
     }
 }
 
+/// The products of an expert, the gate's and up's in one where their types
+/// are alike.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Product {
+    GateUp,
+    Gate,
+    Up,
+    Down,
+}
+
+/// Whether `moe`'s experts run their gate and up products apart, their
+/// matrices being of different types on the device.
+pub(super) fn runs_apart(moe: &Moe) -> bool {
+    form::device_type(moe.gate.ty) != form::device_type(moe.up.ty)
+}
+
+/// Whether `moe`'s gate and up matrices read their input quantized alike.
+fn reads_alike(moe: &Moe) -> bool {
+    let block = |ty| expert_block(form::device_type(ty));
+    block(moe.gate.ty) == block(moe.up.ty)
+}
+
+/// Queues quantizing the `n` rows of the experts' input `h` as the gate
+/// matrices read it, and as the up matrices do when they read it otherwise.
+fn quantize_input(
+    k: &Kernels,
+    moe: &Moe,
+    h: &DeviceBuffer<f32>,
+    n: usize,
+    work: &mut ExpertWork,
+    stream: &Stream,
+) -> kinetic_cuda::Result<()> {
+    let (d, gate) = (moe.router.cols, form::device_type(moe.gate.ty));
+    quantize(k, gate, h, n, d, &mut work.hq, &mut work.hd, stream)?;
+    if reads_alike(moe) {
+        return Ok(());
+    }
+    let up = form::device_type(moe.up.ty);
+    quantize(k, up, h, n, d, &mut work.upq, &mut work.upd, stream)
+}
+
 /// Assignments per group for a batch of `tokens` through `moe`'s experts:
 /// wide groups, run on tensor cores, once the batch is large enough to give
 /// experts many tokens each, if the device has forms for both types.
 fn group_size(k: &Kernels, moe: &Moe, tokens: usize) -> usize {
-    let wide = [moe.gate.ty, moe.down.ty]
+    let wide = [moe.gate.ty, moe.up.ty, moe.down.ty]
         .into_iter()
         .all(|ty| k.moe_wide(form::device_type(ty)));
     match wide && tokens >= EXPERT_WIDE {
@@ -481,7 +554,9 @@ fn predict(gates: &[f32], gating: &Gating, n_exp: usize, k: usize, g: usize) -> 
 }
 
 fn check_types(m: &Moe) -> Result<(), LoadError> {
-    let ok = [m.gate.ty, m.down.ty].into_iter().all(form::supported) && m.gate.ty == m.up.ty;
+    let ok = [m.gate.ty, m.up.ty, m.down.ty]
+        .into_iter()
+        .all(form::supported);
     if ok {
         Ok(())
     } else {

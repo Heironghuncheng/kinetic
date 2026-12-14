@@ -273,20 +273,30 @@ pub(super) fn run_experts(moe: &Moe, h: &[f32], jobs: &[Job]) -> Vec<f32> {
         Some(s) => v * s[e],
         None => v,
     };
-    let x = Inputs::new(device_type(moe.gate.ty), h, d);
-    let act = products(
-        [&moe.gate, &moe.up],
-        &experts,
-        &x,
-        |s| jobs[s].row as usize,
-        jobs.len(),
-        |e, [gate, up]| {
-            gate.iter()
-                .zip(&up)
-                .map(|(&g, &u)| moe.glu.apply(scaled(0, e, g), scaled(1, e, u)))
-                .collect()
-        },
-    );
+    let glu = |e: usize, g: f32, u: f32| moe.glu.apply(scaled(0, e, g), scaled(1, e, u));
+    let input = |s: usize| jobs[s].row as usize;
+    let (gate_ty, up_ty) = (device_type(moe.gate.ty), device_type(moe.up.ty));
+    let x = Inputs::new(gate_ty, h, d);
+    let act = if expert_block(gate_ty) == expert_block(up_ty) {
+        products(
+            [&moe.gate, &moe.up],
+            &experts,
+            &x,
+            input,
+            jobs.len(),
+            |e, [gate, up]| gate.iter().zip(&up).map(|(&g, &u)| glu(e, g, u)).collect(),
+        )
+    } else {
+        // the up matrix reads its input quantized its own way
+        let gate = products([&moe.gate], &experts, &x, input, jobs.len(), |_, [g]| g);
+        let x = Inputs::new(up_ty, h, d);
+        let up = products([&moe.up], &experts, &x, input, jobs.len(), |_, [u]| u);
+        gate.iter()
+            .zip(&up)
+            .enumerate()
+            .map(|(i, (&g, &u))| glu(jobs[i / f].expert as usize, g, u))
+            .collect()
+    };
     let x = Inputs::new(device_type(moe.down.ty), &act, f);
     products(
         [&moe.down],

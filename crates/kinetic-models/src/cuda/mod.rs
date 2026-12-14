@@ -639,6 +639,7 @@ impl<'m> CudaModel<'m> {
                 .map(CudaExperts::score_rows)
                 .max()
                 .unwrap_or(0),
+            apart: moes.iter().any(experts::runs_apart),
         };
         ExpertWork::new(&self.gpu, &dims)
     }
