@@ -11,6 +11,14 @@ the rules in [Versioning](https://veloresearch.github.io/kinetic/versioning.html
 - Microsoft Phi-3 Mini 4K Instruct (`phi3`) on the CPU, tested with
   Microsoft's Q4_K_M GGUF. The 128K variant is not supported.
 
+### Devices
+
+- `--split-mode row` (`-sm row`) splits every layer of a dense model over two
+  CUDA GPUs by heads and rows, so both work on each token at once, with
+  results that differ slightly from one GPU's. It needs peer access between
+  the GPUs; without it, use `--split-mode layer`
+  ([#40](https://github.com/Veloresearch/kinetic/pull/40), @brianporeilly).
+
 ### Fixed
 
 - Gemma 3 models from Ollama now load when their GGUF headers omit the
