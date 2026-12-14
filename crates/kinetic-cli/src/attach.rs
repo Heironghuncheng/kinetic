@@ -1,14 +1,15 @@
 //! Images attached to the next chat message: from a file path, typed or
-//! dropped on the window, or from the clipboard.
+//! dropped on the window, or from the clipboard; and WAV files by path.
 
 use std::path::Path;
 
-/// An image waiting to go out with the next message.
+/// An image or a sound waiting to go out with the next message.
 pub struct Attachment {
     pub name: String,
     pub bytes: Vec<u8>,
-    pub width: u32,
-    pub height: u32,
+    pub sound: bool,
+    /// "1280x720" for an image, "3.2 s" for a sound.
+    size: String,
 }
 
 impl Attachment {
@@ -17,26 +18,43 @@ impl Attachment {
         let img = kinetic_vision::decode(&bytes).map_err(|e| format!("{name}: {e}"))?;
         Ok(Attachment {
             name,
-            width: img.width(),
-            height: img.height(),
+            size: format!("{}x{}", img.width(), img.height()),
+            sound: false,
             bytes,
         })
     }
 
     /// Reads the image file at `path`.
     pub fn open(path: &Path) -> Result<Attachment, String> {
-        let bytes = std::fs::read(path).map_err(|e| format!("{}: {e}", path.display()))?;
-        let name = path.file_name().map_or_else(
-            || path.display().to_string(),
-            |n| n.to_string_lossy().into_owned(),
-        );
+        let (name, bytes) = read(path)?;
         Attachment::new(name, bytes)
+    }
+
+    /// Reads the WAV file at `path`.
+    pub fn open_sound(path: &Path) -> Result<Attachment, String> {
+        let (name, bytes) = read(path)?;
+        let samples = kinetic_audio::decode(&bytes).map_err(|e| format!("{name}: {e}"))?;
+        Ok(Attachment {
+            name,
+            size: format!("{:.1} s", samples.data.len() as f32 / samples.rate as f32),
+            sound: true,
+            bytes,
+        })
     }
 
     /// "screenshot.png 1280x720"
     pub fn describe(&self) -> String {
-        format!("{} {}x{}", self.name, self.width, self.height)
+        format!("{} {}", self.name, self.size)
     }
+}
+
+fn read(path: &Path) -> Result<(String, Vec<u8>), String> {
+    let bytes = std::fs::read(path).map_err(|e| format!("{}: {e}", path.display()))?;
+    let name = path.file_name().map_or_else(
+        || path.display().to_string(),
+        |n| n.to_string_lossy().into_owned(),
+    );
+    Ok((name, bytes))
 }
 
 const EXTENSIONS: [&str; 6] = ["png", "jpg", "jpeg", "webp", "bmp", "gif"];

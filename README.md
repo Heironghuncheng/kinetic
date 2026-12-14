@@ -575,7 +575,7 @@ Examples: [Python, C and Rust](https://veloresearch.github.io/kinetic/bindings.h
 | Llama 3, Mistral, Mistral Nemo, SmolLM2 | `llama` | |
 | Microsoft Phi-3 Mini 4K Instruct | `phi3` | Microsoft's Q4_K_M GGUF; use `--device cpu` for the tested configuration. CUDA and 128K are not supported |
 | Gemma 3 | `gemma3` | |
-| LFM3, LFM2 | `lfm3`, `lfm2` | convolution and attention; LFM3-VL and LFM3-Omni with images |
+| LFM3, LFM2 | `lfm3`, `lfm2` | convolution and attention; LFM3-VL with images, LFM3-Omni with images and sound |
 | Granite 3 and 4.0 | `granite`, `granitehybrid`, `granitemoe` | dense, hybrid, MoE |
 | OLMo 2, Falcon-H1 | `olmo2`, `falcon-h1` | |
 | EXAONE 4.0, ERNIE 4.5, Hunyuan | `exaone4`, `ernie4_5`, `hunyuan-dense` | |
@@ -585,7 +585,9 @@ Examples: [Python, C and Rust](https://veloresearch.github.io/kinetic/bindings.h
 | Qwen3-Reranker | `qwen3` | `/v1/rerank` |
 
 Images need the model's vision projector (`mmproj`): `qwen3vl_merger` for
-Qwen3.5, `gemma4v` for Gemma 4, `lfm3vl` for LFM3-VL and LFM3-Omni.
+Qwen3.5, `gemma4v` for Gemma 4, `lfm3vl` for LFM3-VL and LFM3-Omni. Sound
+needs an audio tower in the projector: `lfm3a` for LFM3-Omni and
+LFM3-Audio.
 
 **Weights:** F32, F16, BF16, Q8_0, Q4_0, Q4_1, Q5_0, Q5_1, the K-quants
 (Q2_K to Q6_K), the IQ formats (IQ1_S to IQ4_XS), TQ1_0, TQ2_0, MXFP4, NVFP4,

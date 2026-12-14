@@ -118,6 +118,27 @@ to a few digits. On the text side, an image's rows enter the prompt as
 `Input::Image`; models with (time, row, column) rotary positions place them
 on the image grid, every other model gives them consecutive positions.
 
+### Audio
+
+The same projector file may hold an audio tower, named in
+`clip.audio.projector_type`; with it, prompts may carry WAV files (`kinetic
+run --audio`, `/audio` in chat, `input_audio` parts in the server).
+
+| Projector type | Models                        |
+|----------------|-------------------------------|
+| `lfm3a`        | LFM3-Omni, LFM3-Audio, d1-Omni |
+
+Sound is encoded on the CPU. Each audio tower is one file in
+`crates/kinetic-audio/src/` with an `Encoder` implementation (`prepare`
+turns samples into the model's spectrogram, `encode` turns that into rows)
+and one line in `PROJECTORS`. `log_mel` in `mel.rs` is llama.cpp's
+front end; check a new type with
+`cargo run --release -p kinetic-audio --example encode -- <mmproj> speech.wav <dump>`,
+where `<dump>` holds llama.cpp's rows for the same file, written by
+`llama-mtmd-cli` with `MTMD_DEBUG_EMBEDDINGS=<dump>`. A sound's rows enter
+the prompt as one row of `Input::Image`, so they take consecutive
+positions.
+
 ### Tokenizers
 
 The tokenizer is read from the file. Kinetic has byte-level BPE

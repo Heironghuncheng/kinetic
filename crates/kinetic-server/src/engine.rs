@@ -5,6 +5,7 @@ use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock, PoisonError};
 use std::time::Duration;
 
+use kinetic_audio::AudioEncoder;
 use kinetic_gguf::Gguf;
 use kinetic_grammar::{Grammar, Vocabulary};
 use kinetic_models::speculative::dry_breakers;
@@ -13,6 +14,7 @@ use kinetic_vision::VisionEncoder;
 use serde_json::{Map, Value};
 
 use crate::backend::{Backend, Job, PromptImage, Timings};
+use crate::hearing::{Hearing, AUDIO_PLACEHOLDERS};
 use crate::logprobs::TextLogprobs;
 use crate::metrics::{Load, Slot, Stats};
 use crate::model_info::ModelInfo;
@@ -74,6 +76,8 @@ pub struct Prompt {
     pub thinking: Option<bool>,
     /// Image files, in the order the text places them.
     pub images: Vec<Vec<u8>>,
+    /// WAV files, in the order the text places them.
+    pub audio: Vec<Vec<u8>>,
     /// The tools the model may call; calls in the output are split off
     /// unless this is empty.
     pub tools: Vec<Value>,
@@ -86,6 +90,7 @@ impl Prompt {
             text: text.into(),
             thinking: None,
             images: Vec::new(),
+            audio: Vec::new(),
             tools: Vec::new(),
         }
     }
@@ -154,6 +159,7 @@ pub struct Engine<'a> {
     /// Built on the first constrained request; it walks every token.
     vocab: OnceLock<Vocabulary>,
     vision: Option<Vision<'a>>,
+    hearing: Option<Hearing<'a>>,
     info: ModelInfo,
     slots: usize,
     /// Idle backends with their slot ids.
@@ -223,6 +229,7 @@ impl<'a> Engine<'a> {
             context_length,
             vocab: OnceLock::new(),
             vision: None,
+            hearing: None,
             info: ModelInfo::new(gguf),
             slots: 1,
             free: Mutex::new(vec![(0, backend)]),
@@ -446,6 +453,32 @@ impl<'a> Engine<'a> {
         self.vision.is_some()
     }
 
+    /// Lets prompts carry sound, which `encoder` turns into rows of the
+    /// model's embeddings.
+    pub fn with_audio(mut self, encoder: AudioEncoder<'a>) -> Result<Self, RequestError> {
+        let bos = self.tokenizer.bos();
+        let placeholder = AUDIO_PLACEHOLDERS
+            .iter()
+            .find_map(|text| {
+                let ids = self.tokenizer.encode(text, true);
+                match ids.strip_prefix(bos.as_slice()).unwrap_or(&ids) {
+                    &[id] => Some(id),
+                    _ => None,
+                }
+            })
+            .ok_or_else(|| RequestError("the model has no token for sound".into()))?;
+        self.hearing = Some(Hearing {
+            encoder,
+            placeholder,
+        });
+        Ok(self)
+    }
+
+    /// Whether prompts may carry sound.
+    pub fn hears_audio(&self) -> bool {
+        self.hearing.is_some()
+    }
+
     /// The model's name as clients see it.
     pub fn name(&self) -> &str {
         &self.name
@@ -504,6 +537,7 @@ impl<'a> Engine<'a> {
             thinking: Some(opens_thinking(&text)),
             text,
             images: Vec::new(),
+            audio: Vec::new(),
             tools,
         })
     }
@@ -582,7 +616,13 @@ impl<'a> Engine<'a> {
         if ids.is_empty() {
             return Err(RequestError("the prompt is empty".into()));
         }
-        let images = self.place_images(&prompt.images, &mut ids)?;
+        let mut images = self.place_images(&prompt.images, &mut ids)?;
+        if !prompt.audio.is_empty() {
+            let hearing = self.hearing.as_ref().ok_or_else(|| {
+                RequestError("the model was started without an audio projector (--mmproj)".into())
+            })?;
+            hearing.place(&prompt.audio, &mut ids, &mut images)?;
+        }
         let room = self.context_length.saturating_sub(ids.len());
         if room == 0 {
             return Err(RequestError(format!(
@@ -784,7 +824,11 @@ impl Engine<'_> {
             return 0;
         }
         let ids = self.encode(&prompt.text);
-        if !prompt.images.is_empty() || ids.is_empty() || ids.len() >= self.context_length {
+        if !prompt.images.is_empty()
+            || !prompt.audio.is_empty()
+            || ids.is_empty()
+            || ids.len() >= self.context_length
+        {
             return 0;
         }
         let me = self.drafts.fetch_add(1, Ordering::SeqCst) + 1;

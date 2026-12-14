@@ -17,6 +17,7 @@ mod cuda;
 mod drafter;
 mod embeddings;
 mod engine;
+mod hearing;
 mod http;
 mod llama;
 mod logprobs;
