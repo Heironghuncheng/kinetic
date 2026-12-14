@@ -221,6 +221,10 @@ fn route(engine: &Engine, head: &Head, body: &[u8], out: &mut impl Write) -> Res
             expect(head, "POST")?;
             prefill(engine, parse(head, body)?, out)
         }
+        "/receipts/verify" => {
+            expect(head, "POST")?;
+            send_json(out, &receipt::api::verify(engine, parse(head, body)?)?)
+        }
         "/embeddings" | "/rerank" | "/reranking" => Err(ApiError::invalid(format!(
             "{} generates text; serve an embedding or ranking model for {}",
             engine.name(),

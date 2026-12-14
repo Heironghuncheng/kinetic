@@ -6,6 +6,7 @@
 //! the device class, the prompt tokens and the sampling settings. Bits are
 //! promised for the same build on the same device class, not across them.
 
+pub(crate) mod api;
 mod file_hash;
 mod verify;
 
