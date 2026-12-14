@@ -6,6 +6,7 @@ use kinetic_cuda::{DeviceBuffer, Event, ExpertArena, ExpertTables, PinnedBuffer,
 use super::cache::{ExpertCache, SlotLayout};
 use super::place::Place;
 use super::plan::{self, Plan};
+use super::ring::Ring;
 use super::stats::Stats;
 use super::Gpu;
 use crate::blocks::{Job, Moe};
@@ -82,8 +83,12 @@ pub(in crate::cuda) struct Offload<'m> {
     pub(super) layouts: Vec<SlotLayout>,
     pub(super) tables: ExpertTables,
     pub(super) arenas: Vec<DeviceBuffer<u8>>,
-    /// [`TRANSIT_SLOTS`] slots of the staging region's size.
+    /// [`TRANSIT_SLOTS`] slots of the staging region's size, and the ring
+    /// large batches use them as.
     pub(super) transit: DeviceBuffer<u8>,
+    pub(super) ring: Ring,
+    /// Fewest tokens of a batch whose layers stream through the ring.
+    pub(super) stream_from: usize,
     pub(super) cache: ExpertCache,
     pub(super) staging: Staging,
     pub(super) costs: Costs,
@@ -159,6 +164,8 @@ impl<'m> Offload<'m> {
             tables: ExpertTables::new(&gpu.ctx).map_err(err)?,
             arenas,
             transit,
+            ring: Ring::new(gpu, n_experts).map_err(err)?,
+            stream_from: super::ring::STREAM_FROM,
             staging,
             costs: Costs::default(),
             expected_host: 0.0,
@@ -219,6 +226,17 @@ impl<'m> Offload<'m> {
         }
         gpu.stream.synchronize()?;
         Ok(tables)
+    }
+
+    /// Makes every copy look cheaper than running an expert on the host.
+    #[cfg(test)]
+    pub(super) fn favour_copies(&mut self) {
+        self.costs = Costs {
+            host: 1.0,
+            host_per_token: 1.0,
+            copy: 0.0,
+            slowdown: 1.0,
+        };
     }
 
     pub fn n_experts(&self) -> usize {
