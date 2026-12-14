@@ -208,7 +208,8 @@ may use one of `grammar` and `response_format`, not both.
 
 `"receipt": true` on `/v1/chat/completions` or `/v1/completions` adds a
 `receipt` object to the response (to the last chunk of a stream) that
-`kinetic verify-receipt` can rerun; see [Receipts](receipts.md). A request
+`kinetic verify-receipt` or [`/v1/receipts/verify`](#verifying-receipts)
+can check; see [Receipts](receipts.md). A request
 without a `seed` gets a fresh one, recorded in the receipt. Receipts are
 signed when the server was started with `--sign-key`. Requests with images
 cannot have a receipt yet.
@@ -220,6 +221,45 @@ curl http://127.0.0.1:8080/v1/chat/completions -H "Content-Type: application/jso
 }' | python -c "import json,sys; json.dump(json.load(sys.stdin)['receipt'], open('answer.json','w'))"
 kinetic verify-receipt answer.json
 ```
+
+### Verifying receipts
+
+`POST /v1/receipts/verify` checks a receipt against the model the server
+holds, the way `kinetic verify-receipt` does: in one pass, exactly when the
+receipt's build, device class and load settings are the server's, and by
+margin across devices otherwise ([Receipts](receipts.md#verifying)). The
+body is the receipt itself, or an object with the receipt as `receipt` and
+any of `check` (`auto`, the default, `exact` or `across`) and `tolerance`
+(nats per logit, 0.5 by default). The server refuses a receipt made with
+another model file, by BLAKE3, and one whose hashes or signature do not
+match. The check takes a slot like any request.
+
+```sh
+curl http://127.0.0.1:8080/v1/receipts/verify -H "Content-Type: application/json" -d @answer.json
+```
+
+```json
+{
+  "object": "receipt.verification",
+  "verified": true,
+  "signature": {"valid": true, "public_key": "8e79e51c11472a6cffd70635753a7cce14c4335e1f18435459c3ebb35b3f720b"},
+  "model": {"file": "LFM3-1.7B-Q4_K_M.gguf", "blake3": "f4240740be2392a21da1668fab289a441684b47db70bd96d8f863b576f44bfb4"},
+  "verdicts": [{
+    "verdict": "identical", "check": "exact", "device": "cpu-x86_64-avx2",
+    "tokens": 18, "matched": 18, "reasons": [],
+    "blake3": "7bd0632303b6fcbdb7f440d8c19415fa73e0afacd6e941137104bf438ebd8662"
+  }]
+}
+```
+
+`verdicts` holds one verdict, or two when an exact check on the receipt's
+device class differs along with the build or load settings and the check
+across devices follows; `verified` is the last one's. A verdict is
+`identical` or `differs` for an exact check, `consistent` or `inconsistent`
+for one across devices, with `difference` (`position`, the `receipt`'s
+token, the token chosen `here`, and across devices its `margin`) where the
+output parts from the receipt, `near_ties` across devices, and `reasons`,
+what differs between the receipt and the server besides the output.
 
 ### Reasoning
 
