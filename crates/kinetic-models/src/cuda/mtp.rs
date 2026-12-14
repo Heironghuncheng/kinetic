@@ -89,6 +89,11 @@ impl CudaModel<'_> {
         self.host.has_mtp()
     }
 
+    /// Whether the model's prediction block runs on the host.
+    pub fn mtp_on_host(&self) -> bool {
+        self.mtp.is_none() && self.host.has_mtp()
+    }
+
     /// A state for feeding the prediction block as many positions as a
     /// sequence holds, or `None` if the model has none. A block the device
     /// does not hold runs on the host.

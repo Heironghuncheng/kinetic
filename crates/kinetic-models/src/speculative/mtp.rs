@@ -19,6 +19,12 @@ pub trait Predictor: Target {
     /// Positions fed to the block so far.
     fn mtp_len(&self, state: &Self::MtpState) -> usize;
 
+    /// Whether the block runs on the host while the model runs elsewhere,
+    /// which makes every draft cost about as much as a step.
+    fn mtp_on_host(&self) -> bool {
+        false
+    }
+
     /// See [`Model::mtp_forward`].
     fn mtp_forward(&self, state: &mut Self::MtpState, hidden: &[f32], tokens: &[u32]) -> Vec<f32>;
 

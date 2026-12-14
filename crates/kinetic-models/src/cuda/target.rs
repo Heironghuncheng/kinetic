@@ -61,6 +61,10 @@ impl Predictor for CudaModel<'_> {
         state.len()
     }
 
+    fn mtp_on_host(&self) -> bool {
+        self.mtp_on_host()
+    }
+
     fn mtp_forward(&self, state: &mut CudaMtpState, hidden: &[f32], tokens: &[u32]) -> Vec<f32> {
         device(CudaModel::mtp_forward(self, state, hidden, tokens))
     }

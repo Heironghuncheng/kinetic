@@ -42,13 +42,16 @@ impl<M: Predictor> Drafter<M> for Source<M> {
 
 /// A decoder whose drafts come from the context, from everything earlier
 /// requests saw and from the model's prediction block when it has one,
-/// whichever has lately been right most.
+/// whichever has lately been right most. A block left on the host beside a
+/// model on a GPU is not used: its drafts cost about a step each, and
+/// feeding it a long prompt takes seconds.
 pub fn decoder<M: Predictor>(model: &M) -> Decoder<Ensemble<Source<M>>> {
     let mut sources = vec![
         Source::Lookup(Lookup::default()),
         Source::Session(SessionIndex::default()),
     ];
-    let mtp = MtpDrafter::new(model).map(|mut d| {
+    let block = (!model.mtp_on_host()).then(|| MtpDrafter::new(model));
+    let mtp = block.flatten().map(|mut d| {
         d.lookup = None;
         Source::Mtp(d)
     });
