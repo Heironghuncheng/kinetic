@@ -1,5 +1,7 @@
 //! Generation on a CUDA GPU.
 
+mod watching;
+
 use std::cell::Cell;
 use std::sync::Arc;
 use std::time::Instant;
@@ -14,6 +16,7 @@ use crate::backend::{image_inputs, Backend, Job, PromptImage, Timings};
 use crate::cpu::CpuBackend;
 use crate::drafter::{self, Source};
 use crate::sequence::{self, Run, Sequence};
+use crate::{Place, Watch};
 
 /// Runs a model on the first CUDA device with the guarantees of
 /// [`CpuBackend`]: speculative decoding that changes no token, greedy or
@@ -38,6 +41,7 @@ pub struct CudaBackend<'a> {
     device: String,
     /// Most draft tokens per step when the device runs only this request.
     max_draft: usize,
+    watch: Arc<Watch>,
 }
 
 /// A prompt's state to keep in the warm cache once the reply is out.
@@ -120,7 +124,10 @@ impl<'a> CudaBackend<'a> {
         drop(gpu.new_mtp_state().map_err(cuda_error)?);
         let mut decoder = drafter::decoder(&*gpu);
         decoder.max_draft = gpu.verify_rows() - 1;
+        let watch = Watch::default();
+        watch.update(|seen| watching::refresh(&gpu, seen));
         Ok(CudaBackend {
+            watch: Arc::new(watch),
             max_draft: decoder.max_draft,
             decoder,
             cached: Some(Sequence {
@@ -209,6 +216,7 @@ impl<'a> CudaBackend<'a> {
             max_draft: self.max_draft,
             ahead: None,
             unsettled: None,
+            watch: Arc::clone(&self.watch),
         })
     }
 
@@ -629,7 +637,25 @@ impl Backend for CudaBackend<'_> {
             seats => MAX_BATCH / seats,
         };
         self.decoder.max_draft = self.max_draft.min(rows.saturating_sub(1));
-        sequence::generate(self, prompt, job, &mut |t| seat.away(|| emit(t)))
+        let watch = Arc::clone(&self.watch);
+        let mut timer = watching::Timer::new(&watch);
+        let timings = sequence::generate(self, prompt, job, &mut |t| {
+            timer.tick(&gpu, t.len());
+            seat.away(|| emit(t))
+        });
+        timer.show(&gpu);
+        timings
+    }
+
+    fn place(&self, tensor: &str) -> Option<Place> {
+        match self.gpu.on_device(tensor) {
+            true => Some(Place::Gpu),
+            false => Some(Place::Ram),
+        }
+    }
+
+    fn watch(&self) -> Option<Arc<Watch>> {
+        Some(Arc::clone(&self.watch))
     }
 
     fn logits(&mut self, tokens: &[u32], all_rows: bool) -> Result<Vec<f32>, String> {

@@ -36,7 +36,7 @@ mod tool_grammar;
 mod vulkan;
 
 pub use backend::{Backend, Job, PromptImage, Timings};
-pub use console::Place;
+pub use console::{Place, Seen, Step, Watch};
 pub use cpu::CpuBackend;
 #[cfg(feature = "cuda")]
 pub use cuda::CudaBackend;

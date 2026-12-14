@@ -1,12 +1,13 @@
 //! The seam between text handling and whatever runs the model.
 
+use std::sync::Arc;
 use std::time::Duration;
 
 use kinetic_grammar::{Grammar, Vocabulary};
 use kinetic_models::Input;
 use kinetic_vision::Embeddings;
 
-use crate::{Logprobs, Place, Sampling};
+use crate::{Logprobs, Place, Sampling, Watch};
 
 /// One generation request, in tokens.
 pub struct Job<'j> {
@@ -74,6 +75,12 @@ pub trait Backend: Send {
 
     /// Where this backend keeps the weight called `tensor`, if it says.
     fn place(&self, _tensor: &str) -> Option<Place> {
+        None
+    }
+
+    /// What the backend shows of its work while it runs, shared by its
+    /// slots, if it shows any.
+    fn watch(&self) -> Option<Arc<Watch>> {
         None
     }
 

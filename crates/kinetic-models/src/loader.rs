@@ -7,6 +7,12 @@ use kinetic_quant::{dequantize, Matrix};
 use crate::blocks::{Activation, Experts, SwiGlu};
 use crate::LoadError;
 
+/// The layer a tensor's name puts it in, `blk.<n>.`, if any.
+#[cfg_attr(not(any(feature = "cuda", feature = "vulkan")), allow(dead_code))]
+pub(crate) fn block_of(tensor: &str) -> Option<usize> {
+    tensor.strip_prefix("blk.")?.split('.').next()?.parse().ok()
+}
+
 /// Typed access to the tensors and hyperparameters of a model file.
 pub(crate) struct Loader<'a> {
     file: &'a dyn TensorSource,
@@ -234,7 +240,7 @@ impl<'a> Loader<'a> {
 mod tests {
     use kinetic_gguf::{Gguf, TensorInfo, TensorSource, TensorType, Value};
 
-    use super::Loader;
+    use super::{block_of, Loader};
 
     struct Header(Gguf);
 
@@ -302,5 +308,12 @@ mod tests {
             let err = Loader::new(&scaled).refuse_weight_scales().unwrap_err();
             assert!(err.0.contains(name), "{}", err.0);
         }
+    }
+
+    #[test]
+    fn layer_tensors_name_their_block() {
+        assert_eq!(block_of("blk.12.ffn_up_exps.weight"), Some(12));
+        assert_eq!(block_of("token_embd.weight"), None);
+        assert_eq!(block_of("blk.x.attn_q.weight"), None);
     }
 }

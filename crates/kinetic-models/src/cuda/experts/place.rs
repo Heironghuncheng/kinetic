@@ -61,6 +61,9 @@ impl Offload<'_> {
         if l == 0 {
             self.stats.tokens += (picks.len() / self.moes[0].n_used) as u64;
         }
+        let last = picks.len().saturating_sub(self.moes[l].n_used);
+        self.latest[l].clear();
+        self.latest[l].extend(picks[last..].iter().map(|p| p.expert));
         self.stats.picks += picks.len() as u64;
         self.stats.used += used.len() as u64;
         self.stats.predicted_used += used

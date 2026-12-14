@@ -35,6 +35,7 @@ mod pass;
 mod per_layer;
 #[cfg(test)]
 mod pieces;
+mod places;
 mod relative;
 mod scratch;
 mod short_conv;

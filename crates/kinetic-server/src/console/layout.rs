@@ -26,7 +26,7 @@ impl Place {
         }
     }
 
-    fn letter(self) -> char {
+    pub(super) fn letter(self) -> char {
         match self {
             Place::Gpu => 'g',
             Place::Ram => 'r',
