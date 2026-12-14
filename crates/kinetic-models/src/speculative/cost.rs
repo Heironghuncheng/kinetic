@@ -76,6 +76,14 @@ impl Costs {
         }
     }
 
+    /// What each row count measured costs in one-row steps, from two rows.
+    pub fn ratios(&self) -> Vec<(usize, f32)> {
+        let measured = self.ratios.iter().enumerate();
+        measured
+            .filter_map(|(i, r)| r.map(|(x, _)| (i + 2, x)))
+            .collect()
+    }
+
     /// Counts a draft that took `took` to make.
     pub fn record_drafting(&mut self, took: Duration) {
         follow(&mut self.drafting, took.as_secs_f32());

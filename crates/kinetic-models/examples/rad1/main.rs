@@ -1,0 +1,306 @@
+//! RAD-1 by workload and source: free chat, code edits and a coding agent's
+//! session (see `workloads.rs`), each three prompts, run plainly and with
+//! each drafter given. Prints tokens per pass, speed, whether every output
+//! equals plain decoding's, and where drafts were lost: steps that did not
+//! ask for one, drafters with nothing to propose, draft tokens cut before
+//! verification and draft tokens rejected. A name ending in `+free` verifies
+//! every draft whole, whatever it costs, which shows what the cost rule
+//! leaves on the table. One decoder serves a workload's prompts in turn, as
+//! a server's does.
+//!
+//! cargo run --release -p kinetic-models --example rad1 -- model.gguf [cpu|gpu] [n] [drafters] [temperature] [workloads]
+//!
+//! `drafters` is a comma-separated list of `lookup|session|mtp|all|server`,
+//! by default `server,server+free`; `server` is what the server drafts
+//! with. With a temperature, prompt `i` is sampled with seed `i` both ways.
+//! `gpu` needs `--features cuda`.
+
+#[path = "../common/mod.rs"]
+mod common;
+mod workloads;
+
+use std::time::Instant;
+
+use kinetic_gguf::GgufFile;
+use kinetic_models::speculative::{
+    Costs, Decoder, Drafter, Ensemble, Greedy, Lookup, MtpDrafter, Policy, Predictor, Sampler,
+    SessionIndex, Tally, Target,
+};
+use kinetic_tokenizer::Tokenizer;
+
+use common::{plain, sampling, Run};
+
+struct Args {
+    n: usize,
+    drafters: Vec<String>,
+    temperature: f32,
+    show: bool,
+}
+
+fn main() -> Result<(), Box<dyn std::error::Error>> {
+    let mut args = std::env::args().skip(1);
+    let path = args
+        .next()
+        .ok_or("usage: rad1 <model.gguf> [cpu|gpu] [n] [drafters] [temperature]")?;
+    let device = args.next().unwrap_or_else(|| "cpu".into());
+    let n: usize = args.next().map_or(Ok(256), |s| s.parse())?;
+    let drafters = args
+        .next()
+        .unwrap_or_else(|| "server,server+free".into())
+        .split(',')
+        .map(str::to_string)
+        .collect();
+    let temperature: f32 = args.next().map_or(Ok(0.0), |s| s.parse())?;
+    let chosen = args.next().unwrap_or_else(|| "chat,edit,agent".into());
+    let args = Args {
+        n,
+        drafters,
+        temperature,
+        show: std::env::var_os("RAD1_SHOW").is_some(),
+    };
+
+    let file = GgufFile::open(&path)?;
+    let tokenizer = Tokenizer::from_gguf(file.header())?;
+    let model = kinetic_models::load(&file)?;
+    let workloads: Vec<(&str, Vec<Vec<u32>>)> = workloads::all()
+        .into_iter()
+        .filter(|w| chosen.split(',').any(|c| c == w.name))
+        .map(|w| {
+            let ids = w.prompts.iter().map(|p| tokenizer.encode(p, true));
+            (w.name, ids.collect())
+        })
+        .collect();
+    let eos = tokenizer.eos();
+    let end_of_turn: Vec<u32> = tokenizer
+        .encode("<|im_end|>", true)
+        .into_iter()
+        .filter(|&t| Some(t) != tokenizer.bos())
+        .collect();
+    let stop = |t: u32| Some(t) == eos || end_of_turn == [t];
+    let decode = |t: &[u32]| tokenizer.decode(t);
+
+    match device.as_str() {
+        "cpu" => run(
+            &model,
+            || model.new_state(),
+            &workloads,
+            &args,
+            stop,
+            decode,
+        ),
+        #[cfg(feature = "cuda")]
+        "gpu" => {
+            let longest = workloads
+                .iter()
+                .flat_map(|(_, p)| p.iter().map(Vec::len))
+                .max()
+                .unwrap_or(0);
+            let gpu = kinetic_models::cuda::CudaModel::load(&model, longest + args.n + 16)?;
+            let state = || gpu.new_state().expect("GPU state");
+            // untimed, so that the experts' pages and cache are warm for both
+            plain(
+                &gpu,
+                &mut Greedy,
+                &mut state(),
+                &workloads[0].1[0],
+                32,
+                stop,
+            );
+            run(&gpu, state, &workloads, &args, stop, decode);
+            if let Some(stats) = gpu.stats() {
+                println!("experts: {stats}");
+            }
+        }
+        other => return Err(format!("unknown device {other}").into()),
+    }
+    Ok(())
+}
+
+fn run<M: Predictor>(
+    model: &M,
+    new_state: impl Fn() -> M::State,
+    workloads: &[(&str, Vec<Vec<u32>>)],
+    args: &Args,
+    stop: impl Fn(u32) -> bool + Copy,
+    decode: impl Fn(&[u32]) -> String,
+) {
+    let generate = |prompt: usize,
+                    ids: &[u32],
+                    decoder: Option<&mut Decoder<Box<dyn Drafter<M> + '_>>>|
+     -> Run {
+        let mut state = new_state();
+        match (args.temperature > 0.0, decoder) {
+            (false, None) => plain(model, &mut Greedy, &mut state, ids, args.n, stop),
+            (false, Some(d)) => speculative(model, &mut Greedy, d, &mut state, ids, args.n, stop),
+            (true, decoder) => {
+                let mut sampler = Sampler::new(sampling(args.temperature, prompt as u64));
+                match decoder {
+                    None => plain(model, &mut sampler, &mut state, ids, args.n, stop),
+                    Some(d) => speculative(model, &mut sampler, d, &mut state, ids, args.n, stop),
+                }
+            }
+        }
+    };
+    for (name, prompts) in workloads {
+        let plain_runs: Vec<Run> = prompts
+            .iter()
+            .enumerate()
+            .map(|(i, p)| generate(i, p, None))
+            .collect();
+        let (tokens, _, seconds) = total(&plain_runs);
+        println!(
+            "{name}: prompts {:?} tokens; plain {tokens} tokens, {:.2} tok/s",
+            prompts.iter().map(Vec::len).collect::<Vec<_>>(),
+            tokens as f64 / seconds
+        );
+        if args.show {
+            plain_runs
+                .iter()
+                .for_each(|r| println!("---\n{}\n---", decode(&r.tokens)));
+        }
+        for drafter in &args.drafters {
+            let Some(mut decoder) = decoder(model, drafter) else {
+                println!("{drafter:>12}: not available");
+                continue;
+            };
+            let runs: Vec<Run> = prompts
+                .iter()
+                .enumerate()
+                .map(|(i, p)| {
+                    decoder.reset(model);
+                    generate(i, p, Some(&mut decoder))
+                })
+                .collect();
+            let identical = runs
+                .iter()
+                .zip(&plain_runs)
+                .filter(|(a, b)| a.tokens == b.tokens)
+                .count();
+            let (tokens, passes, fast) = total(&runs);
+            println!(
+                "{drafter:>12}: identical {identical}/{}, {:.2} tokens/pass, {:.2} tok/s, speedup {:.2}x; {}",
+                runs.len(),
+                tokens as f64 / passes as f64,
+                tokens as f64 / fast,
+                seconds / fast,
+                losses(&decoder.tally)
+            );
+            let ratios: Vec<String> = decoder
+                .costs
+                .ratios()
+                .iter()
+                .map(|(rows, r)| format!("{rows}:{r:.2}"))
+                .collect();
+            println!("{:>12}  step cost by rows: {}", "", ratios.join(" "));
+        }
+    }
+}
+
+/// Runs `prompt` and generates at most `n` tokens speculatively.
+fn speculative<M: Target, P: Policy<M>, D: Drafter<M>>(
+    model: &M,
+    policy: &mut P,
+    decoder: &mut Decoder<D>,
+    state: &mut M::State,
+    prompt: &[u32],
+    n: usize,
+    stop: impl Fn(u32) -> bool + Copy,
+) -> Run {
+    use std::io::Write;
+    let mut trace = std::env::var_os("RAD1_TRACE").map(|path| {
+        std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(path)
+            .expect("trace file")
+    });
+    let mut context = prompt.to_vec();
+    decoder.prefill(model, policy, state, &context, 0);
+    let (mut passes, mut drafted) = (0, 0);
+    let start = Instant::now();
+    while context.len() - prompt.len() < n {
+        let limit = n - (context.len() - prompt.len());
+        let (before, began) = (model.expert_use().unwrap_or_default(), Instant::now());
+        let step = decoder.step(model, policy, state, &mut context, limit, stop);
+        if let Some(file) = &mut trace {
+            let after = model.expert_use().unwrap_or_default();
+            let line = format!(
+                "{} {} {:.6} {} {}",
+                step.drafted + 1,
+                step.tokens,
+                began.elapsed().as_secs_f64(),
+                after.used - before.used,
+                after.missed - before.missed
+            );
+            writeln!(file, "{line}").expect("trace");
+        }
+        passes += 1;
+        drafted += step.drafted;
+        if context.last().copied().is_some_and(stop) {
+            break;
+        }
+    }
+    Run {
+        tokens: context.split_off(prompt.len()),
+        passes,
+        drafted,
+        seconds: start.elapsed().as_secs_f64(),
+    }
+}
+
+fn total(runs: &[Run]) -> (usize, usize, f64) {
+    let tokens = runs.iter().map(|r| r.tokens.len()).sum();
+    let passes = runs.iter().map(|r| r.passes).sum();
+    let seconds = runs.iter().map(|r| r.seconds).sum();
+    (tokens, passes, seconds)
+}
+
+fn losses(t: &Tally) -> String {
+    format!(
+        "{} steps: {} unasked, {} empty; drafted {}, cut {}, verified {}, accepted {}",
+        t.steps,
+        t.unasked,
+        t.empty,
+        t.proposed,
+        t.cut(),
+        t.verified,
+        t.accepted
+    )
+}
+
+/// A decoder drafting with `name`; see the module documentation.
+fn decoder<'a, M: Predictor + 'a>(
+    model: &M,
+    name: &str,
+) -> Option<Decoder<Box<dyn Drafter<M> + 'a>>> {
+    let (base, free) = match name.strip_suffix("+free") {
+        Some(base) => (base, true),
+        None => (name, false),
+    };
+    let mut decoder = match base {
+        "server" => {
+            let mut sources: Vec<Box<dyn Drafter<M> + 'a>> = vec![
+                Box::new(Lookup::default()),
+                Box::new(SessionIndex::default()),
+            ];
+            let block = (!model.mtp_on_host()).then(|| MtpDrafter::new(model));
+            let has_mtp = block.as_ref().is_some_and(Option::is_some);
+            if let Some(mut mtp) = block.flatten() {
+                mtp.lookup = None;
+                sources.push(Box::new(mtp));
+            }
+            let drafter: Box<dyn Drafter<M> + 'a> = Box::new(Ensemble::new(sources));
+            let mut decoder = Decoder::new(drafter);
+            if has_mtp {
+                decoder.max_pause = 0;
+            }
+            decoder
+        }
+        _ => common::decoder(model, base).ok()?,
+    };
+    if free {
+        decoder.costs = Costs::fixed(&[1.0]);
+        decoder.max_pause = 0;
+    }
+    Some(decoder)
+}
