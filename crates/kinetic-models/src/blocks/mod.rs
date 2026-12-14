@@ -198,10 +198,7 @@ impl Mixer<'_> {
                 })
                 .expect("parallel mixers"),
             (Mixer::Relative(_), _) => unreachable!("relative attention runs in its network"),
-            (Mixer::Sparse(a), MixerState::Sparse(s)) => {
-                assert!(grid.is_none(), "sparse attention takes no grid positions");
-                a.forward(h, pos0, tree, s)
-            }
+            (Mixer::Sparse(a), MixerState::Sparse(s)) => a.forward(h, pos0, grid, tree, s),
             (Mixer::Ngram(_), _) => unreachable!("n-gram inputs run in their streams"),
             _ => unreachable!("state does not belong to this mixer"),
         }

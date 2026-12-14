@@ -17,14 +17,8 @@ use crate::LoadError;
 pub(crate) const FAMILY: Family = Family::decoder(&["qwen4exp"], build);
 
 /// Keys and tensors the layers leave to the embedding and head, or do not
-/// need: the context length, and the image token, as this family takes no
-/// images.
-const SKIPPED: &[&str] = &[
-    "context_length",
-    "ple.image_token_id",
-    "token_embd.weight",
-    "output.weight",
-];
+/// need: the context length.
+const SKIPPED: &[&str] = &["context_length", "token_embd.weight", "output.weight"];
 
 /// What every layer shares.
 struct Dims {
@@ -64,6 +58,11 @@ fn build<'a>(l: &Loader<'a>, b: &Basics) -> Result<Stack<'a>, LoadError> {
         }
         None => Vec::new(),
     };
+    // files written before the image token hash image rows as the end of text
+    let image_token = match ple_layers.is_empty() {
+        true => None,
+        false => Some(l.usize_or("ple.image_token_id", l.usize("ple.eos_token_id")?)? as u32),
+    };
     let mut layers = Vec::new();
     let mut mixes = Vec::new();
     for i in 0..n_layer {
@@ -101,6 +100,7 @@ fn build<'a>(l: &Loader<'a>, b: &Basics) -> Result<Stack<'a>, LoadError> {
             head,
             eps: dims.eps,
         }),
+        image_token,
         ..layers.into()
     })
 }
@@ -195,7 +195,7 @@ fn attention<'a>(l: &Loader<'a>, i: usize, c: &Dims) -> Result<Attention<'a>, Lo
             "attention.value_length must equal key_length".into(),
         ));
     }
-    // read for completeness; text rotates every pair by the same position
+    // image rows turn the pairs by time, row and column in turn
     l.hparam("rope.dimension_sections")?;
     Ok(Attention {
         q: l.matrix(&t("attn_q.weight"), c.d, 2 * n_head * hd)?,

@@ -130,6 +130,7 @@ pub(crate) fn build<'a>(
         per_layer,
         network,
         streams,
+        image_token,
     } = build_layers(&l, &basics)?;
     l.refuse_weight_scales()?;
 
@@ -199,6 +200,7 @@ pub(crate) fn build<'a>(
         network,
         streams,
         grid_rope: file.header().arch_key("rope.dimension_sections").is_some(),
+        image_token: image_token.unwrap_or(0),
         taps: Vec::new(),
         shortlist: Default::default(),
         convoy: Default::default(),

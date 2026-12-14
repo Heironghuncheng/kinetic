@@ -111,6 +111,8 @@ pub(crate) struct Stack<'a> {
     pub per_layer: Option<PerLayer<'a>>,
     pub network: Option<Network<'a>>,
     pub streams: Option<Streams<'a>>,
+    /// The token image rows stand for, when not the padding token 0.
+    pub image_token: Option<u32>,
 }
 
 impl<'a> From<Vec<Layer<'a>>> for Stack<'a> {
@@ -121,6 +123,7 @@ impl<'a> From<Vec<Layer<'a>>> for Stack<'a> {
             per_layer: None,
             network: None,
             streams: None,
+            image_token: None,
         }
     }
 }

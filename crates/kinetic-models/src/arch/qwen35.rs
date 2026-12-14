@@ -35,11 +35,8 @@ fn fold(
 pub(crate) const FAMILY: Family = Family::decoder(&["qwen35", "qwen35moe"], |l, b| {
     let (layers, mtp) = load(l, b.d, b.eps, b.folds)?;
     Ok(Stack {
-        layers,
         mtp,
-        per_layer: None,
-        network: None,
-        streams: None,
+        ..layers.into()
     })
 });
 

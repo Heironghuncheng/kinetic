@@ -166,11 +166,8 @@ fn build<'a>(l: &Loader<'a>, b: &Basics) -> Result<Stack<'a>, LoadError> {
         layers: inputs,
     };
     Ok(Stack {
-        layers,
-        mtp: None,
         per_layer: Some(per_layer),
-        network: None,
-        streams: None,
+        ..layers.into()
     })
 }
 
