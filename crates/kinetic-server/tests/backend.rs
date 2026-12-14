@@ -30,6 +30,7 @@ fn generate_logged(
         grammar: None,
         images: &[],
         logprobs,
+        follow: None,
     };
     let mut out = Vec::new();
     backend.generate(prompt, &job, &mut |t| {
@@ -209,6 +210,7 @@ fn generate_timed(backend: &mut dyn Backend, prompt: &[u32]) -> (Vec<u32>, Timin
         grammar: None,
         images: &[],
         logprobs: None,
+        follow: None,
     };
     let mut out = Vec::new();
     let timings = backend.generate(prompt, &job, &mut |t| {
@@ -570,6 +572,7 @@ fn chat_rewritten(
         grammar: None,
         images: &[],
         logprobs: None,
+        follow: None,
     };
     let mut prompt = tokenizer.encode(&CODE.repeat(9), true);
     let (mut answers, mut reused) = (Vec::new(), Vec::new());

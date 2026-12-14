@@ -21,7 +21,7 @@ use crate::template::ChatTemplate;
 use crate::text::{opens_thinking, Split, StopStrings, ThinkSplitter};
 use crate::tool_calls::{self, ToolCall, ToolSplitter};
 use crate::tool_grammar;
-use crate::{Logprobs, Sampling};
+use crate::{Follow, Logprobs, Sampling};
 
 /// Tokens that end a turn in common chat formats, besides the model's EOS.
 const END_OF_TURN: &[&str] = &[
@@ -552,7 +552,7 @@ impl<'a> Engine<'a> {
         on_delta: &mut dyn FnMut(&Split, usize) -> bool,
     ) -> Result<Completion, RequestError> {
         let ids = self.encode(&prompt.text);
-        self.complete_tokens_inner(ids, prompt, request, logprobs, true, on_delta)
+        self.complete_tokens_inner(ids, prompt, request, logprobs, true, None, on_delta)
     }
 
     /// [`Engine::complete_with_logprobs`] after prompt tokens already
@@ -565,9 +565,32 @@ impl<'a> Engine<'a> {
         logprobs: Option<&Logprobs>,
         on_delta: &mut dyn FnMut(&Split, usize) -> bool,
     ) -> Result<Completion, RequestError> {
-        self.complete_tokens_inner(ids, prompt, request, logprobs, false, on_delta)
+        self.complete_tokens_inner(ids, prompt, request, logprobs, false, None, on_delta)
     }
 
+    /// [`Engine::complete_tokens`] along `follow`, such as the output of a
+    /// receipt, a pass of the model taking as many of its tokens as a pass
+    /// verifies of a draft. What comes out is what decoding gives, up to
+    /// where `follow` ends the run.
+    pub fn complete_along(
+        &self,
+        ids: Vec<u32>,
+        request: &Request,
+        follow: &Follow,
+    ) -> Result<Completion, RequestError> {
+        let prompt = Prompt::raw("");
+        self.complete_tokens_inner(
+            ids,
+            &prompt,
+            request,
+            None,
+            false,
+            Some(follow),
+            &mut |_, _| true,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
     fn complete_tokens_inner(
         &self,
         mut ids: Vec<u32>,
@@ -575,6 +598,7 @@ impl<'a> Engine<'a> {
         request: &Request,
         logprobs: Option<&Logprobs>,
         visible_logprobs: bool,
+        follow: Option<&Follow>,
         on_delta: &mut dyn FnMut(&Split, usize) -> bool,
     ) -> Result<Completion, RequestError> {
         if ids.is_empty() {
@@ -640,6 +664,7 @@ impl<'a> Engine<'a> {
             grammar: request.grammar.as_deref().zip(vocab),
             images: &images,
             logprobs,
+            follow,
         };
         let mut count = 0;
         let timings = self.on_backend(&ids, |slot, backend| {
@@ -665,7 +690,7 @@ impl<'a> Engine<'a> {
                         (finish, cut) = (Finish::Stop, true);
                         return false;
                     }
-                    if !open {
+                    if !open || follow.is_some_and(|f| f.ends_at(generated - 1, t)) {
                         return false;
                     }
                 }

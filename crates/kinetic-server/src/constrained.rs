@@ -51,6 +51,25 @@ impl<'g> Constrained<'g> {
         self.seen.clear();
         self.seen.extend_from_slice(generated);
     }
+
+    /// `logits`, the row after `history`, with every token the grammar
+    /// does not allow there at negative infinity; the stop token when it
+    /// allows none.
+    pub(crate) fn masked(&mut self, logits: &[f32], history: &[u32]) -> Result<Vec<f32>, u32> {
+        self.sync(&history[self.start.min(history.len())..]);
+        self.matcher.allowed(&mut self.allowed);
+        if self.allowed.count() == 0 {
+            let stop = self.vocab.stop_tokens().first().copied();
+            return Err(stop.unwrap_or_default());
+        }
+        let mut logits = logits.to_vec();
+        for (id, l) in logits.iter_mut().enumerate() {
+            if !self.allowed.contains(id as u32) {
+                *l = f32::NEG_INFINITY;
+            }
+        }
+        Ok(logits)
+    }
 }
 
 impl<M: Target> Policy<M> for Constrained<'_> {
@@ -67,26 +86,13 @@ impl<M: Target> Policy<M> for Constrained<'_> {
     }
 
     fn choose(&mut self, model: &M, scores: &Vec<f32>, row: usize, history: &[u32]) -> u32 {
-        self.sync(&history[self.start.min(history.len())..]);
-        self.matcher.allowed(&mut self.allowed);
-        if self.allowed.count() == 0 {
-            return self
-                .vocab
-                .stop_tokens()
-                .first()
-                .copied()
-                .unwrap_or_default();
-        }
         let vocab = model.n_vocab();
-        let mut logits = scores[row * vocab..][..vocab].to_vec();
-        for (id, l) in logits.iter_mut().enumerate() {
-            if !self.allowed.contains(id as u32) {
-                *l = f32::NEG_INFINITY;
-            }
-        }
-        match &mut self.sampler {
-            Some(s) => s.sample(&logits, history),
-            None => argmax(&logits),
+        match self.masked(&scores[row * vocab..][..vocab], history) {
+            Err(stop) => stop,
+            Ok(logits) => match &mut self.sampler {
+                Some(s) => s.sample(&logits, history),
+                None => argmax(&logits),
+            },
         }
     }
 }

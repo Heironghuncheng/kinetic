@@ -42,6 +42,7 @@ use kinetic_gguf::{Gguf, GgufFile, TensorSource};
 use kinetic_models::lora::{Adapted, Adapter};
 use kinetic_models::warm::{self, Warm};
 use kinetic_models::{Embedder, Model, RopeScaling, ScalingKind};
+use kinetic_server::receipt::Check;
 use kinetic_server::{Backend, CpuBackend, Embeddings, Engine, Request, Sampling};
 use kinetic_vision::VisionEncoder;
 
@@ -213,19 +214,31 @@ enum Command {
         /// The .ktc file
         file: PathBuf,
     },
-    /// Rerun the request a receipt records and check every output token
+    /// Check every output token of a receipt against the model, in passes
+    /// as wide as drafts are verified: exactly on the receipt's device
+    /// class, by margin on any other
     VerifyReceipt {
         /// The receipt
         file: PathBuf,
         /// The model file [default: the path in the receipt]
         #[arg(short = 'm', long, value_name = "MODEL")]
         model: Option<PathBuf>,
-        /// Where to rerun [default: the receipt's device]
+        /// Where to check [default: the receipt's device]
         #[arg(long, value_enum, ignore_case = true)]
         device: Option<Device>,
         /// CPU threads [default: all]
         #[arg(short = 't', long, value_name = "N")]
         threads: Option<usize>,
+        /// Rerun the request token by token with drafting off instead
+        #[arg(long, conflicts_with = "any_device")]
+        rerun: bool,
+        /// Judge every token by margin, as across device classes, even on
+        /// the receipt's own
+        #[arg(long)]
+        any_device: bool,
+        /// How far apart, in nats, each logit may be across devices
+        #[arg(long, value_name = "NATS", default_value_t = kinetic_server::receipt::TOLERANCE)]
+        tolerance: f32,
     },
     /// Download the newest release of Kinetic for this computer, check it
     /// against the release's checksums and put it in place of this one
@@ -839,7 +852,17 @@ fn run(cli: Cli) -> Result<()> {
             model,
             device,
             threads,
-        } => receipt::verify(&file, model, device, threads),
+            rerun,
+            any_device,
+            tolerance,
+        } => {
+            let how = match (rerun, any_device) {
+                (true, _) => receipt::How::Rerun,
+                (false, true) => receipt::How::Check(Check::Across(tolerance)),
+                (false, false) => receipt::How::Check(Check::Auto(tolerance)),
+            };
+            receipt::verify(&file, model, device, threads, how)
+        }
         Command::Perplexity {
             model,
             text,
