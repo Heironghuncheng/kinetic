@@ -183,6 +183,14 @@ impl Entry {
     }
 }
 
+/// Where [`Warm::find`] found the entry to resume from.
+enum Found {
+    /// In memory, by index.
+    Kept(usize),
+    /// Read from disk, too big to keep in memory.
+    Loaded(Entry),
+}
+
 /// Seconds per byte of reading a cached state from disk before any read
 /// has been timed.
 const LOAD_RATE: f64 = 1.0 / 5e8;
@@ -349,20 +357,37 @@ impl<'m> Warm<'m> {
         prompt: &[u32],
     ) -> (R::State, usize, Option<Vec<f32>>, f64) {
         let restore_rate = self.restore_rate.unwrap_or_else(|| runner.restore_rate());
-        match self.find(prompt, restore_rate) {
-            Some((i, hit)) => {
+        let found = self.find(prompt, restore_rate);
+        match found {
+            Some((found, hit)) => {
                 let restore = Instant::now();
-                self.clock += 1;
-                let e = &mut self.entries[i];
-                e.used = self.clock;
-                let mut state = e.saved.state.clone();
-                let logits = (hit == prompt.len()).then(|| e.saved.logits.clone());
+                let loaded = matches!(found, Found::Loaded(_));
+                let (mut state, logits, rate, bytes) = match found {
+                    Found::Kept(i) => {
+                        self.clock += 1;
+                        let e = &mut self.entries[i];
+                        e.used = self.clock;
+                        let logits = (hit == prompt.len()).then(|| e.saved.logits.clone());
+                        (e.saved.state.clone(), logits, e.meta.rate, e.bytes)
+                    }
+                    Found::Loaded(e) => {
+                        let (rate, bytes) = (e.meta.rate, e.bytes);
+                        let saved = Arc::try_unwrap(e.saved).unwrap_or_else(|s| Saved {
+                            state: s.state.clone(),
+                            logits: s.logits.clone(),
+                        });
+                        let logits = (hit == prompt.len()).then_some(saved.logits);
+                        (saved.state, logits, rate, bytes)
+                    }
+                };
                 let reached = self.model.truncate(&mut state, hit);
                 debug_assert_eq!(reached, hit);
-                let (rate, bytes) = (e.meta.rate, e.bytes);
                 let state = runner.restore(state);
-                let measured = restore.elapsed().as_secs_f64() / bytes.max(1) as f64;
-                self.restore_rate = Some(average(self.restore_rate, measured));
+                // a state read from disk skips the copy the rate includes
+                if !loaded {
+                    let measured = restore.elapsed().as_secs_f64() / bytes.max(1) as f64;
+                    self.restore_rate = Some(average(self.restore_rate, measured));
+                }
                 (state, hit, logits, rate)
             }
             None => (runner.restore(self.model.new_state()), 0, None, 0.0),
@@ -374,23 +399,36 @@ impl<'m> Warm<'m> {
     /// must save more prefill time than restoring and saving it cost. Until
     /// a prefill has been timed, every state is worth keeping.
     pub fn worth_keeping<R: Runner>(&self, runner: &R, tokens: usize) -> bool {
-        let bytes: usize = self
-            .model
-            .layers
-            .iter()
-            .flat_map(|l| l.mixer.buffer_lens(tokens))
-            .sum::<usize>()
-            * 4;
+        let lens = |marked: Option<bool>| -> usize {
+            self.model
+                .layers
+                .iter()
+                .filter(|l| marked.is_none_or(|m| l.mixer.needs_mark() == m))
+                .flat_map(|l| l.mixer.buffer_lens(tokens))
+                .sum()
+        };
+        let bytes = 4 * lens(None);
+        // a state neither memory nor disk can hold is never resumed from;
+        // its marks, on the grid, at the branch and at its end, count too
+        let marks = self.grid.map_or(0, |g| tokens / g + 2);
+        let stored = (bytes + 4 * marks * lens(Some(true))) as u64;
         let restore = self.restore_rate.unwrap_or_else(|| runner.restore_rate());
-        tokens as f64 * self.rate >= 2.0 * bytes as f64 * restore
+        self.holds(stored) && tokens as f64 * self.rate >= 2.0 * bytes as f64 * restore
+    }
+
+    /// Whether memory or disk has room for an entry of `bytes`.
+    fn holds(&self, bytes: u64) -> bool {
+        bytes <= self.budget as u64 || self.disk.as_ref().is_some_and(|d| d.holds(bytes))
     }
 
     /// Keeps a copy of `state`, which `tokens` produced and whose next-token
     /// logits are `logits`, with its marks off the grid thinned out as
     /// [`replaced`] says. Entries it makes redundant are dropped, and the
-    /// least recently used ones go once memory is over budget. The copy is
-    /// in memory either way and the disk write runs in the background; an
-    /// error means only that the write could not start.
+    /// least recently used ones go once memory is over budget. The copy
+    /// stays in memory when it fits the memory budget and goes to disk when
+    /// it fits the disk's, with the write running in the background; one
+    /// that fits neither is not kept. An error means only that the write
+    /// could not start.
     pub fn insert(&mut self, tokens: &[u32], state: &State, logits: &[f32]) -> io::Result<()> {
         assert_eq!(tokens.len(), state.len(), "tokens do not match the state");
         assert_eq!(
@@ -413,6 +451,10 @@ impl<'m> Warm<'m> {
             rate: self.rate,
         };
         let mut entry = Entry::new(meta, state, logits.to_vec());
+        // nor does one with no room drop the entries it covers
+        if !self.holds(entry.bytes as u64) {
+            return Ok(());
+        }
         let saved = self.disk.as_mut().map_or(Ok(()), |d| {
             d.save(&entry.meta, &entry.saved, entry.bytes, self.grid)
         });
@@ -421,13 +463,16 @@ impl<'m> Warm<'m> {
             .retain(|e| !entry.meta.covers(&e.meta, self.grid));
         self.clock += 1;
         entry.used = self.clock;
-        self.keep(entry);
+        // one too big for memory may still be on disk
+        let _ = self.keep(entry);
         saved
     }
 
-    fn keep(&mut self, entry: Entry) {
+    /// Keeps `entry` in memory, unless it alone is over budget: then gives
+    /// it back.
+    fn keep(&mut self, entry: Entry) -> Option<Entry> {
         if entry.bytes > self.budget {
-            return;
+            return Some(entry);
         }
         self.entries.push(entry);
         while self.memory_bytes() > self.budget {
@@ -436,14 +481,15 @@ impl<'m> Warm<'m> {
                 .expect("over budget with no entries");
             self.entries.swap_remove(oldest);
         }
+        None
     }
 
-    /// The entry, by index into memory, to resume `prompt` from and how many
-    /// of its tokens to keep: the one that saves the most prefill time over
-    /// restoring it at `restore_rate` seconds per byte, and for a file also
-    /// over reading it; a file is loaded first. `None` when running the
-    /// prompt from the start is expected to be as fast.
-    fn find(&mut self, prompt: &[u32], restore_rate: f64) -> Option<(usize, usize)> {
+    /// The entry to resume `prompt` from and how many of its tokens to keep:
+    /// the one that saves the most prefill time over restoring it at
+    /// `restore_rate` seconds per byte, and for a file also over reading it;
+    /// a file is loaded first, and kept in memory if it fits. `None` when
+    /// running the prompt from the start is expected to be as fast.
+    fn find(&mut self, prompt: &[u32], restore_rate: f64) -> Option<(Found, usize)> {
         let rate = self.rate;
         let align = self.align;
         let gain = |m: &Meta, bytes: usize, read: f64| {
@@ -479,13 +525,15 @@ impl<'m> Warm<'m> {
                 self.load_rate = average(Some(self.load_rate), measured);
                 self.clock += 1;
                 entry.used = self.clock;
-                self.keep(entry);
+                if let Some(entry) = self.keep(entry) {
+                    return Some((Found::Loaded(entry), hit));
+                }
                 if let Some(at) = self.entries.iter().position(|e| e.used == self.clock) {
-                    return Some((at, hit));
+                    return Some((Found::Kept(at), hit));
                 }
             }
         }
-        memory.map(|(i, hit, _)| (i, hit))
+        memory.map(|(i, hit, _)| (Found::Kept(i), hit))
     }
 
     /// Runs `tokens` in batches that end on the grid, at length `branch`

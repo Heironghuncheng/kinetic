@@ -290,6 +290,39 @@ fn warm_prefills_match_cold_ones() {
     let from_disk = reopened.prefill(&second);
     assert_eq!(from_disk.hit, b.hit);
     assert_eq!(bits(&from_disk.logits), bits(&b.logits));
+
+    // A state too big for memory resumes straight from its file.
+    let mut no_memory = Warm::new(&model, id, 0).with_disk(&dir, 1 << 30).unwrap();
+    let loaded = no_memory.prefill(&second);
+    assert_eq!(loaded.hit, b.hit);
+    assert_eq!(bits(&loaded.logits), bits(&b.logits));
+    assert!(no_memory.entries.is_empty());
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+#[test]
+#[ignore = "needs KINETIC_TEST_GGUF"]
+fn a_state_over_the_disk_budget_leaves_the_files_there() {
+    let (path, file) = test_model();
+    let model = crate::load(&file).unwrap();
+    let vocab = model.n_vocab();
+    let id = model_id(&path).unwrap();
+    let dir = temp_dir("warm-over-budget");
+    let (short, long) = (tokens(100, 11, vocab), tokens(1500, 12, vocab));
+    let mut warm = Warm::new(&model, id, 0);
+    let (a, b) = (warm.prefill(&short), warm.prefill(&long));
+    let size = |s: &State| codec::state_bytes(s) as u64;
+    let budget = size(&a.state) * 3 / 2;
+    assert!(size(&b.state) > budget, "the long state must be the bigger");
+
+    let mut warm = Warm::new(&model, id, 0).with_disk(&dir, budget).unwrap();
+    warm.insert(&short, &a.state, &a.logits).unwrap();
+    warm.insert(&long, &b.state, &b.logits).unwrap();
+    drop(warm);
+    let files: Vec<_> = std::fs::read_dir(&dir).unwrap().collect();
+    assert_eq!(files.len(), 1, "only the state that fits is written");
+    let mut reopened = Warm::new(&model, id, 0).with_disk(&dir, budget).unwrap();
+    assert_eq!(reopened.prefill(&short).hit, short.len());
     std::fs::remove_dir_all(&dir).unwrap();
 }
 

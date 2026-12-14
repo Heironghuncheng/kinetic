@@ -77,6 +77,10 @@ impl Disk {
         grid: Option<usize>,
     ) -> io::Result<()> {
         self.wait();
+        // trimming would delete it, after every file older than it
+        if !self.holds(bytes as u64) {
+            return Ok(());
+        }
         let mut key = Hasher::default();
         key.word(self.model_id);
         meta.tokens.iter().for_each(|&t| key.word(t.into()));
@@ -126,6 +130,13 @@ impl Disk {
             self.files.remove(i);
         }
         entry
+    }
+
+    /// Whether a file for an entry of `bytes` in memory fits the budget,
+    /// with room for what the file adds: a header, lengths and mark
+    /// positions.
+    pub fn holds(&self, bytes: u64) -> bool {
+        bytes + bytes / 1024 + (1 << 20) <= self.budget
     }
 
     /// Waits for the background write, if one is running.

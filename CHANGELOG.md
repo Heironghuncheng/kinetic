@@ -24,6 +24,12 @@ the rules in [Versioning](https://veloresearch.github.io/kinetic/versioning.html
 - Gemma 3 models from Ollama now load when their GGUF headers omit the
   normalization epsilon or rotary settings
   ([#45](https://github.com/Veloresearch/kinetic/pull/45)).
+- Warm Start resumes from a state too big for its memory, straight from
+  the file, where it dropped the state after reading it and ran the prompt
+  from the start; on Qwen3.8 27B that was every prompt over about 4.5k
+  tokens. A state too big for the disk is no longer written, which deleted
+  every older file as the cache directory was trimmed
+  ([#49](https://github.com/Veloresearch/kinetic/pull/49), @brianporeilly).
 
 ## [0.1.1] - 2026-11-27
 
