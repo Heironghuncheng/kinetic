@@ -55,21 +55,47 @@ main { flex: 1; min-height: 0; display: flex; flex-direction: column; }
 .view.on { display: flex; }
 .card { background: var(--cell); border-radius: var(--r); }
 
-.hero { flex: 1; min-height: 320px; display: flex; flex-direction: column; padding: 22px 26px 16px; gap: 16px; }
+.hero { flex: 1; min-height: 360px; position: relative; overflow: hidden; }
+.hero-top { position: absolute; inset: 22px 344px auto 26px; display: grid; gap: 14px; pointer-events: none; z-index: 1; }
 .hero-head { display: flex; align-items: flex-end; gap: 16px; flex-wrap: wrap; }
 .hero h1 { margin: 0; font-size: clamp(24px, 2.5vw, 36px); line-height: 1.04; font-weight: 560; letter-spacing: -1.3px; text-wrap: balance; }
 .hero h1 em.s { font-size: 1.12em; color: var(--orange); }
 .facts { margin-left: auto; display: flex; gap: 22px; color: var(--sub); font-size: 12px; text-align: right; }
 .facts b { display: block; font: 400 16px var(--mono); color: var(--text); }
-.lives { display: grid; gap: 8px; }
+.lives { display: grid; gap: 8px; max-width: 560px; }
 .lives .track { display: flex; gap: 3px; height: 14px; }
 .lives .track i { display: block; border-radius: 5px; min-width: 6px; transition: flex-grow .4s; }
 .lives .keys { display: flex; gap: 6px 26px; flex-wrap: wrap; color: var(--sub); font-size: 13px; }
 .lives .keys b { font: 400 13px var(--mono); color: var(--text); margin-right: 6px; }
 .lives .keys i { display: inline-block; width: 9px; height: 9px; border-radius: 3px; margin-right: 7px; }
-.mapwrap { position: relative; flex: 1; min-height: 160px; }
-#map { position: absolute; inset: 0; width: 100%; height: 100%; display: block; cursor: crosshair; }
-.legend { display: flex; flex-wrap: wrap; gap: 6px 20px; color: var(--faint); font-size: 12px; }
+.mapwrap { position: absolute; inset: 0; }
+#map { position: absolute; inset: 0; width: 100%; height: 100%; display: block; cursor: grab; touch-action: none; }
+#opened { position: absolute; right: 16px; top: 16px; bottom: 16px; width: 304px; background: rgba(31, 31, 35, .92); border-radius: 18px; padding: 14px 16px; backdrop-filter: blur(8px); display: flex; flex-direction: column; gap: 7px; overflow: auto; scrollbar-width: none; z-index: 2; }
+#opened h2 { margin: 2px 0 0; font-size: 17px; font-weight: 560; letter-spacing: -0.4px; }
+#opened p { margin: 0; color: var(--sub); font-size: 12px; }
+#opened td { padding: 3px 8px 3px 0; font-size: 12px; background: none !important; }
+#opened td:first-child { font-family: var(--mono); }
+#o-grid { width: min(100%, 24vh); aspect-ratio: 1; height: auto; align-self: center; display: block; cursor: crosshair; flex: none; }
+#o-open { margin-top: auto; flex: none; }
+#opened.open #o-grid { width: min(100%, 18vh); } #opened.open .route, #opened.open #o-where { display: none; }
+.spine { display: flex; gap: 2px; height: 30px; flex: none; }
+.spine button { flex: 1; min-width: 2px; height: 100%; padding: 0; border-radius: 2px; background: #2b2a31; display: flex; align-items: flex-end; overflow: hidden; }
+.spine button i { display: block; width: 100%; background: #6f677c; border-radius: 2px; transition: height .6s; }
+.spine button.att i { background: var(--lavender); }
+.spine button:hover i { background: var(--text); }
+.spine button[aria-current="true"] { background: #3a3238; } .spine button[aria-current="true"] i { background: var(--orange); }
+.cap { display: flex; justify-content: space-between; color: var(--faint); font: 400 10px var(--mono); margin-top: -3px; }
+.seg { display: flex; background: var(--ink); border-radius: 11px; padding: 3px; gap: 3px; flex: none; }
+.seg button { flex: 1; padding: 5px 6px; border-radius: 8px; font-size: 12px; color: var(--sub); background: none; }
+.seg button[aria-pressed="true"] { background: var(--cell-2); color: var(--text); }
+.route { display: flex; flex-wrap: wrap; gap: 4px; flex: none; }
+.route span { flex-basis: 100%; color: var(--sub); font-size: 12px; }
+.route b { font-weight: 400; font-size: 11px; padding: 2px 6px; border-radius: 6px; background: var(--ink); color: var(--lavender); }
+.route b.gpu { color: var(--orange); }
+.step { display: flex; gap: 2px; height: 6px; margin-top: 6px; } .step i { display: block; border-radius: 3px; min-width: 3px; }
+.stepcap { color: var(--faint); font-size: 11px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+#opened .hint { margin: 8px 0 0; color: var(--faint); font-size: 12px; }
+.legend { position: absolute; left: 26px; right: 344px; bottom: 14px; display: flex; flex-wrap: wrap; gap: 6px 20px; color: var(--faint); font-size: 12px; pointer-events: none; }
 .legend i { display: inline-block; width: 7px; height: 7px; border-radius: 50%; margin-right: 6px; vertical-align: 0; background: var(--text); }
 #tip { position: absolute; pointer-events: none; background: #26262b; border-radius: 12px; padding: 9px 12px; font-size: 12px; line-height: 1.5; max-width: 280px; box-shadow: 0 8px 24px rgba(0, 0, 0, .45); display: none; z-index: 3; }
 #tip b { font-weight: 560; display: block; }
@@ -92,20 +118,39 @@ main { flex: 1; min-height: 0; display: flex; flex-direction: column; }
 .chat { flex: 1; min-height: 0; display: flex; flex-direction: column; overflow: hidden; width: min(860px, 100%); margin: 0 auto; }
 .pane-head { display: flex; align-items: baseline; gap: 8px; padding: 14px 18px 8px; font-weight: 560; font-size: 15px; letter-spacing: -0.2px; }
 .pane-head span { color: var(--sub); font-weight: 400; font-size: 12px; margin-left: auto; }
-#log { flex: 1; min-height: 0; overflow-y: auto; padding: 4px 18px 10px; display: flex; flex-direction: column; gap: 12px; }
-.msg { max-width: 92%; white-space: pre-wrap; overflow-wrap: anywhere; }
-.msg.me { align-self: flex-end; background: var(--cell-2); padding: 8px 12px; border-radius: 14px 14px 4px 14px; }
-.msg .meta { display: block; margin-top: 5px; color: var(--faint); font: 400 11px var(--mono); }
-.empty { color: var(--sub); margin: auto 0; }
-.empty b { display: block; color: var(--text); font: 400 22px/1.15 var(--serif); font-style: italic; margin-bottom: 6px; }
-form { display: flex; gap: 8px; padding: 8px 10px 10px; align-items: flex-end; }
-textarea { flex: 1; resize: none; background: var(--cell-2); border: 0; border-radius: 14px; padding: 10px 12px; height: 42px; max-height: 120px; }
+#log { flex: 1; min-height: 0; overflow-y: auto; padding: 6px 20px 12px; display: flex; flex-direction: column; gap: 18px; }
+.msg { max-width: 100%; overflow-wrap: anywhere; line-height: 1.55; }
+.msg.me { align-self: flex-end; max-width: 80%; white-space: pre-wrap; background: var(--cell-2); padding: 9px 14px; border-radius: 16px 16px 5px 16px; }
+.msg .text { white-space: pre-wrap; }
+.msg pre { margin: 8px 0; background: var(--ink); border-radius: 12px; padding: 12px 14px; overflow-x: auto; font: 400 12px/1.5 var(--mono); white-space: pre; }
+.speed { display: flex; flex-wrap: wrap; align-items: baseline; gap: 4px 14px; margin-top: 8px; color: var(--faint); font: 400 11px var(--mono); }
+.speed b { font: 400 20px/1 var(--mono); letter-spacing: -0.8px; color: var(--orange); }
+.speed b small { font: 400 11px var(--sans); color: var(--sub); letter-spacing: 0; margin-left: 4px; }
+.speed.live b::after { content: ""; display: inline-block; width: 6px; height: 6px; border-radius: 50%; background: var(--orange); margin-left: 6px; vertical-align: middle; animation: beat 1s infinite; }
+@keyframes beat { 50% { opacity: .25; } }
+.empty { margin: auto 0; display: grid; gap: 14px; color: var(--sub); }
+.empty b { display: block; color: var(--text); font: 400 30px/1.1 var(--serif); font-style: italic; }
+.starts { display: flex; flex-wrap: wrap; gap: 8px; }
+.starts button { background: var(--cell-2); padding: 9px 14px; border-radius: 13px; text-align: left; }
+.starts button:hover { background: #2a2a2f; }
+.small { padding: 5px 10px; font-size: 12px; border-radius: 10px; margin-left: 8px; }
+#ask { display: flex; gap: 8px; margin: 6px 12px 12px; padding: 6px; align-items: flex-end; background: var(--cell-2); border-radius: 18px; }
+textarea { flex: 1; resize: none; background: none; border: 0; padding: 8px 10px; height: 38px; max-height: 140px; outline: none !important; }
+#ask:focus-within { background: #26262b; }
 textarea::placeholder { color: var(--faint); }
 
 .reqs { flex: 1; min-height: 0; display: flex; flex-direction: column; overflow: hidden; }
 .tablewrap { overflow: auto; padding: 0 8px 10px; flex: 1; min-height: 0; }
 table { width: 100%; border-collapse: collapse; font-size: 12px; }
-th { text-align: left; color: var(--faint); font-weight: 400; padding: 4px 10px; position: sticky; top: 0; background: var(--cell); }
+th { text-align: left; color: var(--faint); font-weight: 400; padding: 6px 10px; position: sticky; top: 0; background: var(--cell); }
+th[data-k] { cursor: pointer; user-select: none; }
+th[data-k]:hover { color: var(--text); }
+th[aria-sort="ascending"]::after { content: " ↑"; color: var(--orange); } th[aria-sort="descending"]::after { content: " ↓"; color: var(--orange); }
+th[aria-sort="ascending"], th[aria-sort="descending"] { color: var(--text); }
+.reuse { display: block; height: 3px; border-radius: 2px; background: var(--orange); margin: 3px 0 0 auto; min-width: 0; }
+.sums { display: flex; flex-wrap: wrap; gap: 8px; padding: 2px 16px 12px; }
+.sums div { background: var(--cell-2); border-radius: 12px; padding: 8px 12px; color: var(--sub); font-size: 12px; }
+.sums b { display: block; font-size: 18px; font-weight: 400; color: var(--text); }
 td { padding: 6px 10px; white-space: nowrap; }
 td.r, th.r { text-align: right; }
 tbody tr:nth-child(odd) td { background: #1b1b1f; }
@@ -120,10 +165,11 @@ dialog p { margin: 0 0 14px; color: var(--sub); }
 .row label { color: var(--sub); margin-right: auto; display: flex; gap: 7px; align-items: center; }
 
 @media (max-width: 980px) {
+  #opened { position: static; width: auto; margin: 380px 16px 16px; } .hero-top { right: 26px; } #o-grid { width: min(100%, 300px); } .hero { min-height: 0 !important; display: block; } .mapwrap { height: 380px; inset: 0 0 auto 0; } .legend { display: none; }
   body { height: auto; }
   .meters { grid-template-columns: 1fr 1fr; } .meters .meter:last-child { grid-column: 1 / -1; }
   .facts { display: none; }
-  .mapwrap { height: 260px; flex: none; }
+  .hero { min-height: 520px; flex: none; }
 }
 @media (max-width: 520px) { .meters { grid-template-columns: 1fr; } nav button { padding: 7px 9px; } .model { display: none; } }
 @media (prefers-reduced-motion: reduce) { * { animation: none !important; transition: none !important; } }
@@ -145,7 +191,7 @@ dialog p { margin: 0 0 14px; color: var(--sub); }
 <main>
   <div class="view on" id="v-dashboard">
     <section class="card hero" aria-label="Where the model lives">
-      <div class="hero-head">
+      <div class="hero-top"><div class="hero-head">
         <h1><span id="h-name">Your model</span>, <em class="s">as it runs.</em></h1>
         <div class="facts">
           <div><b id="f-params">–</b>parameters</div>
@@ -160,16 +206,27 @@ dialog p { margin: 0 0 14px; color: var(--sub); }
           <span><i style="background:var(--lavender)"></i><b id="k-ram">–</b>in memory</span>
           <span><i style="background:var(--disk)"></i><b id="k-disk">–</b>read from disk when needed</span>
         </div>
+      </div></div>
+      <div class="mapwrap"><canvas id="map" role="img" tabindex="0" aria-label="The model as a block of plates, one per layer, coloured by where the weights live; a passing token threads the experts it uses"></canvas><div id="tip"></div>
+        <aside id="opened">
+          <div class="spine" id="spine" aria-label="Layers"></div>
+          <div class="cap"><span>1</span><span>experts found on the GPU, layer by layer</span><span id="o-last"></span></div>
+          <h2 id="o-title"></h2><p id="o-kind"></p>
+          <div class="seg" id="o-modes"><button data-mode="place" aria-pressed="true">Where they live</button><button data-mode="heat" aria-pressed="false">How often used</button></div>
+          <canvas id="o-grid" width="272" height="272" role="img" aria-label="The experts of this layer"></canvas>
+          <p id="o-where"></p>
+          <div class="route" id="o-route" hidden></div>
+          <table hidden><tbody id="o-rows"></tbody></table>
+          <button class="quiet" id="o-open">Open this layer</button></aside>
       </div>
-      <div class="mapwrap"><canvas id="map" role="img" aria-label="One column per layer, first to last, split by where its weights live; a token lights each layer as it crosses"></canvas><div id="tip"></div></div>
       <div class="legend">
-        <span>One column is one layer, first to last.</span>
-        <span><i></i>experts the passing token used</span>
-        <span id="l-att" hidden><i style="background:var(--faint)"></i>layer with attention</span>
+        <span>Drag to turn, scroll to zoom, click a layer to open it. The larger plates are the attention layers.</span>
+        <span><i></i>experts a passing token used</span>
+        <span id="l-att" hidden></span>
       </div>
     </section>
     <div class="meters">
-      <section class="card meter"><span class="label">Writing</span><div class="big num"><span id="d-tps">–</span><small>tokens a second</small></div><canvas class="spark" id="sp-d"></canvas></section>
+      <section class="card meter"><span class="label">Writing</span><div class="big num"><span id="d-tps">–</span><small>tokens a second</small></div><canvas class="spark" id="sp-d"></canvas><div class="step" id="d-step" hidden></div><span class="stepcap" id="d-stepcap"></span></section>
       <section class="card meter"><span class="label">Reading the prompt</span><div class="big num"><span id="p-tps">–</span><small>tokens a second</small></div><canvas class="spark" id="sp-p"></canvas></section>
       <section class="card meter"><span class="label">Where the speed comes from</span>
         <div class="why">
@@ -183,14 +240,15 @@ dialog p { margin: 0 0 14px; color: var(--sub); }
 
   <div class="view" id="v-requests">
     <section class="card reqs" aria-label="Requests"><div class="pane-head">Requests<span id="r-busy"></span></div>
-      <div class="tablewrap"><table><thead><tr><th>Time</th><th>Request</th><th>Endpoint</th><th class="r">Prompt</th><th class="r">Reused</th><th class="r">Written</th><th class="r">Tokens a second</th><th class="r">Took</th></tr></thead><tbody id="r-full"></tbody></table></div>
+      <div class="sums" id="r-sums"></div>
+      <div class="tablewrap"><table><thead><tr id="r-head"><th data-k="time">Time</th><th data-k="id">Request</th><th data-k="endpoint">Endpoint</th><th class="r" data-k="prompt">Prompt</th><th class="r" data-k="cached">Reused</th><th class="r" data-k="output">Written</th><th class="r" data-k="tps">Tok/s</th><th class="r" data-k="ms">Took</th></tr></thead><tbody id="r-full"></tbody></table></div>
     </section>
   </div>
 
   <div class="view" id="v-chat">
     <section class="card chat" aria-label="Chat">
-      <div class="pane-head">Chat<span id="c-model"></span></div>
-      <div id="log" aria-live="polite"><div class="empty"><b>Ask it something.</b>Every answer comes with its numbers, measured on this machine.</div></div>
+      <div class="pane-head">Chat<span id="c-model"></span><button class="quiet small" id="c-new" hidden>New chat</button></div>
+      <div id="log" aria-live="polite"></div>
       <form id="ask"><textarea id="q" placeholder="Write a message" rows="1" aria-label="Message"></textarea><button class="primary" id="send">Send</button></form>
     </section>
   </div>
@@ -226,7 +284,7 @@ const fmt = {
   time: t => new Date(t).toLocaleTimeString("en-GB"),
 };
 
-const state = { model: null, demo: false, stats: null, requests: [], decode: [], prompt: [], lit: new Map(), band: new Map(), rects: [], pulses: [], nextPulse: 0, geo: null };
+const state = { model: null, demo: false, stats: null, requests: [], decode: [], prompt: [], lit: new Map(), band: new Map(), rects: [], pulses: [], nextPulse: 0, geo: null, uses: new Map(), seen: 0, hits: [], route: [] };
 
 /* A model shaped like a 35B mixture of experts, used when no server answers. */
 function sampleModel() {
@@ -266,7 +324,8 @@ function sampleStats(t) {
   const decode = busy ? 15 + 3 * Math.sin(t / 900) + 2 * Math.sin(t / 310) : 0;
   const active = {};
   if (busy) for (let l = 0; l < 40; l++) active[l] = Array.from({ length: 8 }, (_, k) => (l * 13 + k * 29 + Math.floor(t / 420) * (k + 3)) % 256);
-  return { decode_tps: decode, prompt_tps: busy ? 102 + 9 * Math.sin(t / 700) : 0, busy: busy ? 1 : 0, slots: 1, hit_rate: 0.77, tokens_per_pass: 1.6, reused_tokens: 31968 + Math.floor((t - born) / 90), active };
+  const step = [{ name: "experts in memory", ms: 40, place: "ram" }, { name: "waiting on the GPU", ms: 15, place: "wait" }, { name: "experts on the GPU", ms: 5, place: "gpu" }, { name: "mixers and attention", ms: 7, place: "rest" }];
+  return { step, decode_tps: decode, prompt_tps: busy ? 102 + 9 * Math.sin(t / 700) : 0, busy: busy ? 1 : 0, slots: 1, hit_rate: 0.77, tokens_per_pass: 1.6, reused_tokens: 31968 + Math.floor((t - born) / 90), active };
 }
 
 function sampleRequests(now) {
@@ -296,6 +355,7 @@ async function start() {
   $("f-size").textContent = fmt.bytes(m.bytes);
   $("f-ctx").textContent = fmt.count(m.context);
   fillLives();
+  buildScene(); buildSpine(); $("o-last").textContent = state.model.layers.length; select(state.model.layers.findIndex(l => l.kind === "attention") >= 0 ? state.model.layers.findIndex(l => l.kind === "attention") : 0);
   resize();
   tick();
   setInterval(tick, 1000);
@@ -316,6 +376,13 @@ async function tick() {
   push(state.decode, s.decode_tps); push(state.prompt, s.prompt_tps);
   if (s.decode_tps) $("d-tps").textContent = fmt.tps(s.decode_tps);
   if (s.prompt_tps) $("p-tps").textContent = fmt.tps(s.prompt_tps);
+  fillSpine();
+  const step = s.step && s.step.length ? s.step : null, bar = $("d-step"); bar.hidden = !step;
+  if (step) {
+    const all = step.reduce((a, p) => a + p.ms, 0), tone = { gpu: C.gpu, ram: C.ram, wait: "#6b6672", rest: "#4b4754" };
+    bar.replaceChildren(...step.map(p => { const i = document.createElement("i"); i.style.flex = p.ms; i.style.background = tone[p.place] || tone.rest; i.title = `${p.name}: ${p.ms.toFixed(0)} ms`; return i; }));
+    $("d-stepcap").textContent = `One token, ${all.toFixed(0)} ms: ` + [...step].sort((a, b) => b.ms - a.ms).slice(0, 2).map(p => `${p.ms.toFixed(0)} ${p.name}`).join(", ");
+  } else $("d-stepcap").textContent = "";
   $("dot").classList.toggle("idle", !s.busy);
   $("m-state").textContent = s.busy ? "answering" : "ready";
   $("w-hit").textContent = s.hit_rate == null ? "–" : Math.round(s.hit_rate * 100) + "%";
@@ -346,91 +413,335 @@ function fillLives() {
   $("l-att").hidden = !m.layers.some(l => l.kind === "attention") || m.layers.every(l => l.kind === "attention");
 }
 
-/* A token crosses the model: each layer it reaches lifts for a moment and shows the experts it picked. */
+/* The model as a block of plates, one per layer in order, with the embedding in front and the output head behind.
+   A plate's size follows its weights; its tiles are coloured by where they live. A passing token threads the
+   experts it picked. Clicking a plate parts the block around it and shows its tensors. */
+const S = 6, GRID = 16, STEP = 0.62, GAP = 3.4;
+const cam = { yaw: -0.92, pitch: 0.42, dist: 40, tx: 0, ty: 2.4, tz: 0, zoom: 0.92 };
+const view = { sel: null, open: false, t: 0, hover: null, cell: null, drag: null, moved: false, drawn: [] };
+const SHADE = { gpu: [217, 154, 108], ram: [142, 128, 170], disk: [74, 70, 86] }, BODY = [26, 25, 31];
+const css = n => getComputedStyle(document.documentElement).getPropertyValue(n).trim(), MONO = css("--mono"), SANS = css("--sans");
+const placeOf = c => c === "g" ? "gpu" : c === "r" ? "ram" : "disk";
+
+function cellsOf(l) {
+  if (l.cells) return l.cells;
+  const cells = [];
+  if (l.experts) {
+    const n = l.experts.count, side = Math.ceil(Math.sqrt(n));
+    const order = Array.from({ length: n }, (_, k) => k).sort((a, b) => "grd".indexOf(l.experts.place[a]) - "grd".indexOf(l.experts.place[b]) || a - b);
+    l.slot = new Array(n); l.gridSide = side;
+    order.forEach((k, s) => { l.slot[k] = s; cells.push({ u: (s % side) / side, v: Math.floor(s / side) / side, w: 1 / side, h: 1 / side, place: placeOf(l.experts.place[k]), expert: k }); });
+  } else {
+    const list = [...(l.blocks || []), l.ffn].filter(Boolean), total = list.reduce((a, t) => a + t.bytes, 0) || 1; let v = 0;
+    for (const t of list) { const h = t.bytes / total; cells.push({ u: 0, v, w: 1, h, place: t.place, tensor: t }); v += h; }
+  }
+  const at = (u, v) => (cells.find(c => u >= c.u && u < c.u + c.w && v >= c.v && v < c.v + c.h) || cells[cells.length - 1]).place;
+  const runs = f => { const out = []; for (let i = 0; i < GRID; i++) { const p = f((i + 0.5) / GRID), last = out[out.length - 1]; if (last && last[2] === p) last[1] = i + 1; else out.push([i, i + 1, p]); } return out; };
+  l.edge = { top: runs(t => at(t, 0.01)), bottom: runs(t => at(t, 0.99)), right: runs(t => at(0.99, t)), left: runs(t => at(0.01, t)), rows: runs(t => at(0.5, t)) };
+  return l.cells = cells;
+}
+
+/* The plates of the scene, in model order: embedding, table, the layers, the head. */
+function buildScene() {
+  const m = state.model, max = Math.max(...state.shares.map(s => s.total)), items = [];
+  const extra = (g, label) => ({ kind: "global", label, l: { blocks: [g] }, side: S * 0.6, thick: 0.44, tensor: g });
+  const by = r => m.globals.find(g => g.role === r);
+  if (by("embedding")) items.push(extra(by("embedding"), "token in"));
+  if (by("table")) items.push({ ...extra(by("table"), ""), side: S * 1.1, thick: 0.14 });
+  m.layers.forEach((l, i) => items.push({ kind: "layer", layer: i, l, side: S * (l.kind === "attention" ? 1 : 0.86) * (0.9 + 0.1 * Math.sqrt(state.shares[i].total / max)), thick: l.kind === "attention" ? 0.34 : 0.2 }));
+  if (by("head")) items.push(extra(by("head"), "next token"));
+  let x = 0; for (const it of items) { it.x0 = x; x += STEP + (it.kind === "global" ? 0.9 : 0); cellsOf(it.l); }
+  const lastLayer = items.filter(it => it.kind === "layer").pop(), head = items[items.length - 1];
+  if (head.kind === "global" && lastLayer) { head.x0 = lastLayer.x0 + STEP + 0.9; x = head.x0 + STEP; }
+  state.scene = items; state.len = x - STEP;
+}
+
+function camera() {
+  const cy = Math.cos(cam.yaw), sy = Math.sin(cam.yaw), cp = Math.cos(cam.pitch), sp = Math.sin(cam.pitch);
+  return { cy, sy, cp, sp, pos: [cam.tx + cam.dist * sy * cp, cam.ty + cam.dist * sp, cam.tz + cam.dist * cy * cp] };
+}
+function project(c, x, y, z) {
+  const q = state.geo, dx = x - cam.tx, dy = y - cam.ty, dz = z - cam.tz;
+  const x1 = dx * c.cy - dz * c.sy, z1 = dx * c.sy + dz * c.cy, y2 = dy * c.cp - z1 * c.sp, z2 = dy * c.sp + z1 * c.cp;
+  const d = Math.max(0.5, cam.dist - z2), k = q.F / d;
+  return [q.cx + x1 * k, q.H * 0.5 - y2 * k, d];
+}
+function poly(g, pts, rgb, light, alpha) {
+  g.beginPath(); g.moveTo(pts[0][0], pts[0][1]); for (let i = 1; i < pts.length; i++) g.lineTo(pts[i][0], pts[i][1]); g.closePath();
+  g.fillStyle = `rgba(${Math.min(255, rgb[0] * light) | 0},${Math.min(255, rgb[1] * light) | 0},${Math.min(255, rgb[2] * light) | 0},${alpha})`; g.fill();
+}
+const inside = (pts, x, y) => { let c = false; for (let i = 0, j = pts.length - 1; i < pts.length; j = i++) { const a = pts[i], b = pts[j]; if ((a[1] > y) !== (b[1] > y) && x < (b[0] - a[0]) * (y - a[1]) / (b[1] - a[1]) + a[0]) c = !c; } return c; };
+
+function drawPlate(g, c, it, now) {
+  const { l, side, thick } = it, x = it.x, half = thick / 2, hx = half * 0.7, a = it.alpha, fog = it.fog, e = l.edge, y0 = it.lift || 0, m = 0.035;
+  const P = (u, v, dx) => project(c, x + dx, y0 + side * (1 - v), (u - 0.5) * side);
+  const see = (nx, ny, nz, px, py, pz) => nx * (c.pos[0] - px) + ny * (c.pos[1] - py) + nz * (c.pos[2] - pz) > 0;
+  const polys = [], face = pts => { poly(g, pts, BODY, fog, a); polys.push(pts); };
+  const band = (runs, quad, light) => { for (const [i, j, place] of runs) poly(g, quad(Math.max(m, i / GRID), Math.min(1 - m, j / GRID)), SHADE[place], light * fog, a); };
+  if (see(0, 1, 0, x, y0 + side, 0)) { face([P(0, 0, -half), P(1, 0, -half), P(1, 0, half), P(0, 0, half)]); band(e.top, (p, q) => [P(p, 0, -hx), P(q, 0, -hx), P(q, 0, hx), P(p, 0, hx)], 1.08); }
+  if (see(0, -1, 0, x, y0, 0)) { face([P(0, 1, -half), P(1, 1, -half), P(1, 1, half), P(0, 1, half)]); band(e.bottom, (p, q) => [P(p, 1, -hx), P(q, 1, -hx), P(q, 1, hx), P(p, 1, hx)], 0.5); }
+  if (see(0, 0, 1, x, side / 2, side / 2)) { face([P(1, 0, -half), P(1, 0, half), P(1, 1, half), P(1, 1, -half)]); band(e.right, (p, q) => [P(1, p, -hx), P(1, p, hx), P(1, q, hx), P(1, q, -hx)], 0.72); }
+  if (see(0, 0, -1, x, side / 2, -side / 2)) { face([P(0, 0, -half), P(0, 0, half), P(0, 1, half), P(0, 1, -half)]); band(e.left, (p, q) => [P(0, p, -hx), P(0, p, hx), P(0, q, hx), P(0, q, -hx)], 0.62); }
+  for (const dir of [-1, 1]) {
+    if (!see(dir, 0, 0, x + dir * half, side / 2, 0)) continue;
+    const F = (u, v) => P(u, v, dir * half), front = [F(0, 0), F(1, 0), F(1, 1), F(0, 1)]; face(front);
+    if (!(dir < 0 ? it.openFront : it.openBack)) { band(e.rows, (p, q) => [F(m, p), F(1 - m, p), F(1 - m, q), F(m, q)], 0.86); continue; }
+    const pad = l.cells.length > 8 ? 0.12 : 0.03; front.cells = [];
+    for (const cell of l.cells) {
+      const quad = [F(cell.u + cell.w * pad, cell.v + cell.h * pad), F(cell.u + cell.w * (1 - pad), cell.v + cell.h * pad), F(cell.u + cell.w * (1 - pad), cell.v + cell.h * (1 - pad)), F(cell.u + cell.w * pad, cell.v + cell.h * (1 - pad))];
+      const seen = cell.expert == null || it.layer == null ? 0 : state.lit.get(it.layer + ":" + cell.expert), glow = seen ? Math.max(0, 1 - (now - seen) / 1500) : 0, hot = view.cell === cell;
+      poly(g, quad, glow > 0 || hot ? [255, 240, 224] : SHADE[cell.place], glow > 0 || hot ? 1 : 0.92 * fog, a * (glow > 0 && !hot ? 0.5 + 0.5 * glow : 1));
+      front.cells.push([quad, cell]);
+    }
+  }
+  if (it.ring) { const near = c.pos[0] < x ? -half : half, o = [P(0, 0, near), P(1, 0, near), P(1, 1, near), P(0, 1, near)]; g.strokeStyle = `rgba(255,240,224,${0.9 * a})`; g.lineWidth = 1.5; g.beginPath(); o.forEach((p, i) => i ? g.lineTo(p[0], p[1]) : g.moveTo(p[0], p[1])); g.closePath(); g.stroke(); }
+  it.polys = polys;
+}
+
 function pickExperts(layer, seed) {
   const live = state.stats && state.stats.active && state.stats.active[layer];
   if (live && !state.demo) return live;
   const e = state.model.layers[layer].experts; if (!e) return [];
   return Array.from({ length: e.used }, (_, k) => {
-    const h = (Math.imul(seed, 2654435761) + layer * 40503 + k * 9973) >>> 0;
-    const hot = (h % 100) < 77, want = hot ? "g" : "r";
+    const h = (Math.imul(seed, 2654435761) + layer * 40503 + k * 9973) >>> 0, want = (h % 100) < 77 ? "g" : "r";
     for (let i = 0, at = (h >>> 8) % e.count; i < e.count; i++, at = (at + 1) % e.count) if (e.place[at] === want) return at;
     return (h >>> 8) % e.count;
   });
 }
 function advance(now) {
-  const s = state.stats, tps = s ? s.decode_tps : 0;
-  if (tps > 0 && now >= state.nextPulse) { state.pulses.push({ t0: now, at: -1, seed: Math.floor(now) }); state.nextPulse = now + 1000 / Math.min(tps, 1.2); }
-  const L = state.model.layers.length, span = 1700;
+  const s = state.stats, tps = s ? s.decode_tps : 0, L = state.model.layers.length, span = 2400;
+  if (tps > 0 && now >= state.nextPulse) { state.pulses.push({ t0: now, at: -1, seed: Math.floor(now), picks: [] }); state.nextPulse = now + 1500; }
   state.pulses = state.pulses.filter(p => {
     const reach = Math.min(L - 1, Math.floor((now - p.t0) / span * L));
-    for (let l = p.at + 1; l <= reach; l++) { state.band.set(l, now); for (const e of pickExperts(l, p.seed)) state.lit.set(l + ":" + e, now); }
+    for (let l = p.at + 1; l <= reach; l++) {
+      const picks = p.picks[l] = pickExperts(l, p.seed), ex = state.model.layers[l].experts, h = state.hits[l] || (state.hits[l] = { g: 0, n: 0 });
+      for (const e of picks) { state.lit.set(l + ":" + e, now); state.uses.set(l + ":" + e, (state.uses.get(l + ":" + e) || 0) + 1); h.n++; if (ex && ex.place[e] === "g") h.g++; }
+      if (picks.length) state.route[l] = picks;
+      if (l === L - 1) state.seen++;
+    }
     p.at = reach;
-    return now - p.t0 < span + 200;
+    return now - p.t0 < span + 900;
   });
 }
-function rounded(g, x, y, w, h, r) { g.beginPath(); g.roundRect(x, y, w, h, Math.min(r, w / 2, h / 2)); }
+function threads(g, c, now) {
+  const layers = state.scene.filter(it => it.kind === "layer");
+  g.save(); g.globalCompositeOperation = "lighter"; g.lineJoin = "round";
+  for (const p of state.pulses) {
+    const age = now - p.t0, fade = Math.min(1, Math.max(0, 1 - (age - 2400) / 900));
+    for (let j = 0; j < 8; j++) {
+      g.beginPath(); let pt = null;
+      for (let i = 0; i <= p.at; i++) {
+        const it = layers[i], k = p.picks[i] && p.picks[i][j]; if (k == null || !it.l.slot) continue;
+        const n = it.l.gridSide, s = it.l.slot[k], next = project(c, it.x, (it.lift || 0) + it.side * (1 - (Math.floor(s / n) + 0.5) / n), ((s % n + 0.5) / n - 0.5) * it.side);
+        pt ? g.lineTo(next[0], next[1]) : g.moveTo(next[0], next[1]); pt = next;
+      }
+      if (!pt) continue;
+      g.strokeStyle = `rgba(255,222,188,${0.34 * fade})`; g.lineWidth = 1; g.stroke();
+      if (fade === 1) { g.fillStyle = "rgba(255,244,232,0.95)"; g.beginPath(); g.arc(pt[0], pt[1], 2.2, 0, 7); g.fill(); }
+    }
+  }
+  g.restore();
+}
+function floor(g, c) {
+  const len = state.len, r = 1.3;
+  for (let x = -9; x <= len + 9; x += r) for (let z = -12; z <= 12; z += r) {
+    const fall = Math.max(0, 1 - Math.hypot(x - len / 2, z * 1.7) / (len * 0.8 + 6)); if (fall <= 0) continue;
+    const p = project(c, x, -0.02, z); g.fillStyle = `rgba(167,159,177,${0.26 * fall})`; g.fillRect(p[0] - 0.7, p[1] - 0.7, 1.4, 1.4);
+  }
+}
+/* A ruler along the block on the side facing you: a tick per layer, numbered every tenth. */
+function ruler(g, c) {
+  const sgn = c.pos[2] >= 0 ? 1 : -1, z0 = sgn * (S * 0.5 + 0.7);
+  g.font = `400 10px ${MONO}`; g.textAlign = "center"; g.textBaseline = "middle";
+  for (const it of state.scene) {
+    if (it.kind !== "layer") continue;
+    const n = it.layer + 1, mark = n === 1 || n % 10 === 0, sel = it.layer === view.sel, hov = it.layer === view.hover, long = mark || sel || hov;
+    const a = project(c, it.x, 0, z0), b = project(c, it.x, 0, z0 + sgn * (long ? 0.6 : 0.28));
+    g.strokeStyle = sel ? C.gpu : hov ? "#f1f0f3" : `rgba(167,159,177,${mark ? 0.75 : 0.32})`; g.lineWidth = sel ? 1.6 : 1; g.beginPath(); g.moveTo(a[0], a[1]); g.lineTo(b[0], b[1]); g.stroke();
+    if (long) { const t = project(c, it.x, 0, z0 + sgn * 1.35); g.fillStyle = sel ? C.gpu : hov ? "#f1f0f3" : "#6b6672"; g.fillText(n, t[0], t[1]); }
+  }
+}
+function label(g, c, it, text) {
+  const top = project(c, it.x, it.side, 0), y = top[1] - 30; g.font = `500 11px ${SANS}`; g.textAlign = "center"; g.textBaseline = "middle";
+  const w = g.measureText(text).width + 16;
+  g.strokeStyle = "rgba(167,159,177,.5)"; g.lineWidth = 1; g.beginPath(); g.moveTo(top[0], top[1] - 2); g.lineTo(top[0], y + 10); g.stroke();
+  g.fillStyle = "#26262b"; g.beginPath(); g.roundRect(top[0] - w / 2, y - 10, w, 20, 7); g.fill();
+  g.fillStyle = "#c9c3d1"; g.fillText(text, top[0], y + 0.5);
+}
+
 function drawMap() {
-  const cv = $("map"), g = cv.getContext("2d"), now = performance.now(), q = state.geo;
-  if (!q) return;
-  g.setTransform(q.dpr, 0, 0, q.dpr, 0, 0);
-  g.clearRect(0, 0, q.W, q.H);
+  const cv = $("map"), g = cv.getContext("2d"), now = performance.now(), q = state.geo; if (!q || !state.scene) return;
   if (!reduced) advance(now);
-  const m = state.model, order = ["gpu", "ram", "disk"], color = { gpu: C.gpu, ram: C.ram, disk: C.disk };
-  m.layers.forEach((l, i) => {
-    const s = state.shares[i], x = q.x0 + i * (q.w + q.gap), h = q.h * (0.55 + 0.45 * s.total / q.max), y = q.top + q.h - h;
-    const seen = state.band.get(i), lift = seen ? Math.max(0, 1 - (now - seen) / 520) : 0;
-    g.save(); rounded(g, x, y - lift * 4, q.w, h, 7); g.clip();
-    let at = y - lift * 4; const spans = {};
-    for (const p of order) {
-      if (!s.b[p]) continue;
-      const part = h * s.b[p] / s.total;
-      g.fillStyle = color[p]; g.globalAlpha = p === "ram" ? 0.62 : 1; g.fillRect(x, at, q.w, part - 2);
-      spans[p] = [at, part - 2]; at += part;
-    }
-    g.globalAlpha = 1;
-    if (lift > 0) { g.globalAlpha = lift * 0.22; g.fillStyle = "#fff"; g.fillRect(x, y - 6, q.w, h + 6); g.globalAlpha = 1; }
-    if (l.experts) for (let k = 0; k < l.experts.count; k++) {
-      const t = state.lit.get(i + ":" + k); if (!t) continue;
-      const glow = 1 - (now - t) / 1300; if (glow <= 0) { state.lit.delete(i + ":" + k); continue; }
-      const p = l.experts.place[k] === "g" ? "gpu" : l.experts.place[k] === "r" ? "ram" : "disk", sp = spans[p]; if (!sp) continue;
-      const hx = ((k * 2654435761) >>> 0) / 4294967296, hy = ((k * 40503 + 977) % 997) / 997;
-      g.globalAlpha = glow; g.fillStyle = C.lit;
-      g.beginPath(); g.arc(x + 4 + hx * (q.w - 8), sp[0] + 4 + hy * Math.max(0, sp[1] - 8), 2.2, 0, 7); g.fill();
-    }
-    g.restore(); g.globalAlpha = 1;
-    if (l.kind === "attention" && !$("l-att").hidden) { g.fillStyle = "#6b6672"; g.beginPath(); g.arc(x + q.w / 2, q.top + q.h + 10, 2, 0, 7); g.fill(); }
-  });
+  const goal = view.open ? 1 : 0, ease = reduced ? 1 : 0.13;
+  view.t += (goal - view.t) * ease; if (Math.abs(goal - view.t) < 0.002) view.t = goal;
+  const e = view.t * view.t * (3 - 2 * view.t), scene = state.scene, at = scene.findIndex(it => it.layer === view.sel);
+  scene.forEach((it, i) => { it.x = it.x0 + (at < 0 ? 0 : i < at ? -GAP * e : i > at ? GAP * e : 0); it.openFront = i === 0 || (i === at && e > 0.5); it.openBack = i === scene.length - 1 || (i === at && e > 0.5); });
+  const focus = at >= 0 && e > 0 ? scene[at].x0 : state.len / 2;
+  cam.tx += (state.len / 2 + (focus - state.len / 2) * e - cam.tx) * ease; cam.ty += (S * 0.36 - cam.ty) * ease;
+  cam.dist += (q.fit * cam.zoom * (1 + 0.1 * e) - cam.dist) * ease;
+  if (!view.touched && !reduced) cam.yaw = -0.92 + 0.12 * Math.sin(now / 5200);
+  const c = camera();
+  g.setTransform(q.dpr, 0, 0, q.dpr, 0, 0); g.clearRect(0, 0, q.W, q.H);
+  floor(g, c); ruler(g, c);
+  const parts = [...scene];
+  if (at >= 0 && e > 0.02) {
+    const it = scene[at], l = it.l;
+    if (l.experts && l.blocks.length) parts.push({ kind: "part", l: { blocks: l.blocks }, side: it.side * 0.62, thick: 0.16, x: it.x - 1.5 * e, part: true, openFront: true, openBack: true });
+    if (l.shared) parts.push({ kind: "part", l: { blocks: [l.shared] }, side: it.side * 0.44, thick: 0.16, x: it.x + 1.5 * e, part: true, openFront: true, openBack: true });
+    for (const p of parts) if (p.part) cellsOf(p.l);
+  }
+  for (const it of parts) { const p = project(c, it.x, it.side / 2, 0); it.depth = p[2]; }
+  const near = Math.min(...parts.map(p => p.depth)), far = Math.max(...parts.map(p => p.depth));
+  parts.sort((a, b) => Math.abs(b.x - c.pos[0]) - Math.abs(a.x - c.pos[0]));
+  for (const it of parts) {
+    it.fog = 1.04 - 0.3 * (it.depth - near) / Math.max(1, far - near);
+    const up = it.kind === "layer" && it.layer === view.hover && !view.open ? 0.45 : 0; it.lift = (it.lift || 0) + (up - (it.lift || 0)) * 0.25;
+    it.alpha = it.part ? e : 1 - (at >= 0 && it.layer !== view.sel ? 0.5 * e : 0);
+    it.ring = it.kind === "layer" && (it.layer === view.sel || it.layer === view.hover);
+    drawPlate(g, c, it, now);
+  }
+  threads(g, c, now);
+  for (const it of scene) if (it.label && e < 0.5) label(g, c, it, it.label);
+  view.drawn = parts; drawGrid(now);
 }
 function frame() { drawMap(); requestAnimationFrame(frame); }
 
 function resize() {
   const cv = $("map"), box = cv.parentElement.getBoundingClientRect(), dpr = Math.min(2, devicePixelRatio || 1);
-  const W = Math.max(200, Math.floor(box.width)), H = Math.max(120, Math.floor(box.height));
+  const W = Math.max(240, Math.floor(box.width)), H = Math.max(160, Math.floor(box.height));
   cv.width = W * dpr; cv.height = H * dpr;
-  const L = state.model.layers.length, gap = Math.max(2, Math.min(7, Math.floor(W / L / 4)));
-  const w = (W - (L - 1) * gap) / L;
-  state.geo = { W, H, dpr, gap, w, x0: 0, top: 8, h: H - 26, max: Math.max(...state.shares.map(s => s.total)) };
+  if (!state.scene) buildScene();
+  const F = H * 2.2, free = W - (W > 980 ? 336 : 0), fit = Math.max((state.len * 0.68 + S) * F / (free * 0.9), (S * 1.4 + state.len * 0.36) * F / (H * 0.74), state.len * 0.7);
+  state.geo = { W, H, dpr, F, fit, cx: free / 2 };
+  const og = $("o-grid"), side = Math.round(og.clientWidth * dpr); if (side && og.width !== side) og.width = og.height = side; if (!cam.set) { cam.dist = fit; cam.tx = state.len / 2; cam.set = true; }
   drawMap();
   for (const id of ["sp-d", "sp-p"]) { const s = $(id); s.width = s.clientWidth; s.height = s.clientHeight; }
 }
 addEventListener("resize", resize);
 
-$("map").addEventListener("mousemove", ev => {
-  const b = ev.currentTarget.getBoundingClientRect(), q = state.geo, tip = $("tip");
-  const i = Math.floor((ev.clientX - b.left) / (q.w + q.gap)), l = state.model.layers[i];
-  if (!l) { tip.style.display = "none"; return; }
-  const s = state.shares[i], lines = [];
+function hit(x, y) {
+  const drawn = view.drawn || [];
+  for (let i = drawn.length - 1; i >= 0; i--) {
+    const it = drawn[i]; if (!it.polys || it.alpha < 0.3) continue;
+    for (const pts of it.polys) if (inside(pts, x, y)) {
+      if (pts.cells) for (const [quad, cell] of pts.cells) if (inside(quad, x, y)) return { it, cell };
+      return { it };
+    }
+  }
+  return null;
+}
+function describe(h) {
+  const m = state.model, it = h.it, c = h.cell;
+  if (c && c.expert != null) { const n = state.uses.get(it.layer + ":" + c.expert) || 0; return [`expert ${c.expert} of layer ${it.layer + 1}`, [`${it.l.experts.type}, ${fmt.bytes(it.l.experts.bytes)}`, PLACE[c.place], state.seen ? `picked by ${n} of the ${fmt.n(state.seen)} tokens watched here` : "no token watched yet"]]; }
+  if (c && c.tensor) { const t = c.tensor; return [t.name, [`${t.type}, ${t.dims.join(" × ")}`, `${fmt.bytes(t.bytes)}, ${PLACE[t.place]}`]]; }
+  if (it.kind === "global") { const t = it.tensor; return [t.name, [`${t.type}, ${t.dims.join(" × ")}`, `${fmt.bytes(t.bytes)}, ${PLACE[t.place]}`]]; }
+  if (it.kind !== "layer") return null;
+  const l = it.l, s = state.shares[it.layer], lines = [];
   if (l.experts) lines.push(`${l.experts.count} experts, ${l.experts.used} run for each token`, `${s.n.gpu} on the GPU, ${s.n.ram} in memory` + (s.n.disk ? `, ${s.n.disk} on disk` : ""));
-  lines.push(`${fmt.bytes(s.total)} in all, ${fmt.bytes(s.b.gpu)} of it on the GPU`);
-  tip.innerHTML = ""; const head = document.createElement("b");
-  head.textContent = `layer ${i + 1} of ${state.model.layers.length}` + (l.kind === "attention" ? ", attention" : l.kind === "recurrent" ? ", recurrent" : ""); tip.append(head);
-  for (const t of lines) { const e = document.createElement("span"); e.textContent = t; tip.append(e, document.createElement("br")); }
+  lines.push(`${fmt.bytes(s.total)} in all`);
+  return [`layer ${it.layer + 1} of ${m.layers.length}` + (l.kind === "attention" ? ", attention" : l.kind === "recurrent" ? ", recurrent" : ""), lines];
+}
+
+/* The side panel: the layers as a spine, the selected layer's experts and tensors. */
+function select(i, open) {
+  const m = state.model; view.sel = Math.max(0, Math.min(m.layers.length - 1, i)); if (open != null) view.open = open;
+  const l = m.layers[view.sel], s = state.shares[view.sel];
+  $("o-title").textContent = `Layer ${view.sel + 1} of ${m.layers.length}`;
+  $("o-kind").textContent = (l.kind === "attention" ? "Attention, then " : l.kind === "recurrent" ? "A recurrent mixer, then " : "") + (l.experts ? `${l.experts.count} experts, ${l.experts.used} for each token.` : "a feed-forward block.");
+  const rows = [...l.blocks, l.shared, l.ffn].filter(Boolean).map(t => [t.name.replace(/^blk\.\d+\./, "").replace(/\.weight$/, ""), t.type, fmt.bytes(t.bytes)]);
+  if (l.experts) rows.push([`${l.experts.count} experts`, l.experts.type, fmt.bytes(l.experts.bytes * l.experts.count)]);
+  $("o-rows").replaceChildren(...rows.map(r => cells(document.createElement("tr"), r, [2])));
+  $("o-rows").parentElement.hidden = !view.open; $("opened").classList.toggle("open", view.open);
+  $("o-where").textContent = l.experts ? `${s.n.gpu} on the GPU, ${s.n.ram} in memory` + (s.n.disk ? `, ${s.n.disk} on disk` : "") : `${fmt.bytes(s.b.gpu)} of ${fmt.bytes(s.total)} on the GPU`;
+  $("o-open").textContent = view.open ? "Close the block" : "Open this layer";
+  $("o-modes").hidden = !l.experts;
+  [...$("spine").children].forEach((b, k) => b.setAttribute("aria-current", k === view.sel));
+  view.routeShown = null;
+}
+function buildSpine() {
+  $("spine").replaceChildren(...state.model.layers.map((l, i) => {
+    const b = document.createElement("button"); b.append(document.createElement("i")); if (l.kind === "attention") b.className = "att";
+    b.addEventListener("click", () => select(i)); b.addEventListener("pointerenter", () => { view.hover = i; }); b.addEventListener("pointerleave", () => { view.hover = null; });
+    return b;
+  }));
+  fillSpine();
+}
+/* Each bar: the share of this layer's picked experts that were already on the GPU. */
+function fillSpine() {
+  [...$("spine").children].forEach((b, i) => {
+    const h = state.hits[i], s = state.shares[i], l = state.model.layers[i];
+    const f = h && h.n ? h.g / h.n : l.experts ? s.n.gpu / l.experts.count : s.b.gpu / s.total;
+    b.firstChild.style.height = Math.max(6, Math.round(f * 100)) + "%";
+    const what = h && h.n ? `${Math.round(f * 100)}% of the experts it picked were on the GPU` : `${Math.round(f * 100)}% of it is on the GPU`;
+    b.title = `Layer ${i + 1}: ${what}`; b.setAttribute("aria-label", b.title);
+  });
+}
+const HEAT = [[46, 44, 54], [142, 128, 170], [217, 154, 108], [255, 240, 224]];
+function heat(t) { const x = Math.min(0.999, Math.max(0, t)) * 3, i = Math.floor(x), f = x - i; return HEAT[i].map((v, k) => Math.round(v + (HEAT[i + 1][k] - v) * f)); }
+function drawGrid(now) {
+  const cv = $("o-grid"), l = state.model.layers[view.sel ?? 0]; if (!l || !cv.width) return;
+  const g = cv.getContext("2d"), W = cv.width, list = cellsOf(l), big = list.length > 8, byUse = view.mode === "heat" && l.experts;
+  let most = 1; if (byUse) for (const c of list) most = Math.max(most, state.uses.get(view.sel + ":" + c.expert) || 0);
+  g.clearRect(0, 0, W, W);
+  for (const c of list) {
+    const seen = c.expert == null ? 0 : state.lit.get(view.sel + ":" + c.expert), glow = seen ? Math.max(0, 1 - (now - seen) / 1500) : 0, hot = view.cell === c;
+    const rgb = glow > 0 || hot ? [255, 240, 224] : byUse ? heat(Math.sqrt((state.uses.get(view.sel + ":" + c.expert) || 0) / most)) : SHADE[c.place], pad = W / 180;
+    g.fillStyle = `rgba(${rgb[0]},${rgb[1]},${rgb[2]},${glow > 0 && !hot ? 0.5 + 0.5 * glow : 1})`;
+    g.beginPath(); g.roundRect(c.u * W + pad, c.v * W + pad, c.w * W - 2 * pad, c.h * W - 2 * pad, big ? W / 90 : W / 30); g.fill();
+  }
+  const r = state.route[view.sel];
+  if (r !== view.routeShown) {
+    view.routeShown = r; const box = $("o-route"); box.hidden = !r || !l.experts; if (box.hidden) return;
+    const on = r.filter(e => l.experts.place[e] === "g").length, cap = document.createElement("span"); cap.textContent = `Last token: ${on} of ${r.length} were on the GPU`;
+    box.replaceChildren(cap, ...r.map(e => { const b = document.createElement("b"); b.className = "num " + placeOf(l.experts.place[e]); b.textContent = e; return b; }));
+  }
+}
+function showTip(d, x, y, anchorRight) {
+  const tip = $("tip"), box = $("map").getBoundingClientRect();
+  tip.innerHTML = ""; const head = document.createElement("b"); head.textContent = d[0]; tip.append(head);
+  for (const t of d[1]) { const el = document.createElement("span"); el.textContent = t; tip.append(el, document.createElement("br")); }
   tip.style.display = "block";
-  tip.style.left = Math.max(0, Math.min(b.width - 290, ev.clientX - b.left + 14)) + "px";
-  tip.style.top = Math.max(0, ev.clientY - b.top - 70) + "px";
+  tip.style.left = Math.max(0, Math.min(box.width - tip.offsetWidth - 4, anchorRight ? x - tip.offsetWidth - 10 : x + 16)) + "px";
+  tip.style.top = Math.max(0, Math.min(box.height - tip.offsetHeight - 4, y - tip.offsetHeight / 2)) + "px";
+}
+const gridEl = $("o-grid");
+gridEl.addEventListener("pointermove", ev => {
+  const b = gridEl.getBoundingClientRect(), u = (ev.clientX - b.left) / b.width, v = (ev.clientY - b.top) / b.height, box = $("map").getBoundingClientRect();
+  const it = state.scene.find(k => k.layer === view.sel), c = cellsOf(it.l).find(c => u >= c.u && u < c.u + c.w && v >= c.v && v < c.v + c.h);
+  view.cell = c || null; if (!c) { $("tip").style.display = "none"; return; }
+  showTip(describe({ it, cell: c }), $("opened").getBoundingClientRect().left - box.left, ev.clientY - box.top, true);
 });
-$("map").addEventListener("mouseleave", () => { $("tip").style.display = "none"; });
+gridEl.addEventListener("pointerleave", () => { view.cell = null; $("tip").style.display = "none"; });
+$("o-modes").addEventListener("click", ev => { const m = ev.target.dataset.mode; if (!m) return; view.mode = m; for (const b of $("o-modes").children) b.setAttribute("aria-pressed", b.dataset.mode === m); });
+
+const mapEl = $("map");
+mapEl.addEventListener("pointerdown", ev => { view.touched = true; view.drag = { x: ev.clientX, y: ev.clientY, yaw: cam.yaw, pitch: cam.pitch }; view.moved = false; mapEl.setPointerCapture(ev.pointerId); });
+mapEl.addEventListener("pointermove", ev => {
+  const b = mapEl.getBoundingClientRect(), x = ev.clientX - b.left, y = ev.clientY - b.top, tip = $("tip");
+  if (view.drag) {
+    const dx = ev.clientX - view.drag.x, dy = ev.clientY - view.drag.y;
+    if (Math.abs(dx) + Math.abs(dy) > 4) view.moved = true;
+    if (view.moved) { cam.yaw = view.drag.yaw - dx * 0.006; cam.pitch = Math.max(0.06, Math.min(1.3, view.drag.pitch + dy * 0.004)); tip.style.display = "none"; mapEl.style.cursor = "grabbing"; return; }
+  }
+  const h = hit(x, y); view.hover = h && h.it.kind === "layer" ? h.it.layer : null; view.cell = h && h.cell || null;
+  mapEl.style.cursor = h ? "pointer" : "grab";
+  const d = h && describe(h); if (!d) { tip.style.display = "none"; return; }
+  showTip(d, x, y);
+});
+mapEl.addEventListener("pointerup", ev => {
+  const b = mapEl.getBoundingClientRect(), was = view.drag; view.drag = null; mapEl.style.cursor = "grab"; if (!was || view.moved) return;
+  const h = hit(ev.clientX - b.left, ev.clientY - b.top);
+  if (h && h.it.kind === "layer") select(h.it.layer, !(view.open && h.it.layer === view.sel)); else if (!h && view.open) select(view.sel, false);
+});
+mapEl.addEventListener("pointerleave", () => { view.hover = null; view.cell = null; $("tip").style.display = "none"; });
+mapEl.addEventListener("wheel", ev => { ev.preventDefault(); view.touched = true; cam.zoom = Math.max(0.45, Math.min(1.9, cam.zoom * Math.exp(ev.deltaY * 0.0012))); }, { passive: false });
+mapEl.addEventListener("dblclick", () => { cam.yaw = -0.92; cam.pitch = 0.42; cam.zoom = 0.92; view.touched = false; });
+addEventListener("keydown", ev => {
+  if (document.activeElement.tagName === "TEXTAREA" || $("sheet").open) return;
+  if (ev.key === "Escape" && view.open) select(view.sel, false);
+  if (ev.key === "ArrowRight" || ev.key === "ArrowLeft") select((view.sel ?? 0) + (ev.key === "ArrowRight" ? 1 : -1));
+});
+$("o-open").addEventListener("click", () => select(view.sel, !view.open));
 
 function spark(cv, data, color) {
   const g = cv.getContext("2d"), W = cv.width, H = cv.height;
@@ -449,9 +760,20 @@ function cells(tr, values, right) {
   values.forEach((v, i) => { const td = document.createElement("td"); td.textContent = v; if (right.includes(i)) td.className = "r num"; tr.append(td); });
   return tr;
 }
+const sortBy = { k: "time", dir: -1 };
 function fillRequests() {
-  $("r-full").replaceChildren(...state.requests.map(r => cells(document.createElement("tr"), [fmt.time(r.time), r.id, r.endpoint, fmt.n(r.prompt), fmt.n(r.cached), fmt.n(r.output), fmt.tps(r.tps), fmt.secs(r.ms)], [3, 4, 5, 6, 7])));
+  const rows = [...state.requests].sort((a, b) => (a[sortBy.k] > b[sortBy.k] ? 1 : a[sortBy.k] < b[sortBy.k] ? -1 : 0) * sortBy.dir);
+  $("r-full").replaceChildren(...rows.map(r => {
+    const tr = cells(document.createElement("tr"), [fmt.time(r.time), r.id, r.endpoint, fmt.n(r.prompt), fmt.n(r.cached), fmt.n(r.output), fmt.tps(r.tps), fmt.secs(r.ms)], [3, 4, 5, 6, 7]);
+    if (r.prompt) { const bar = document.createElement("i"); bar.className = "reuse"; bar.style.width = Math.round(100 * r.cached / r.prompt) + "%"; tr.children[4].append(bar); }
+    return tr;
+  }));
+  for (const th of $("r-head").children) th.setAttribute("aria-sort", th.dataset.k === sortBy.k ? (sortBy.dir > 0 ? "ascending" : "descending") : "none");
+  const sum = k => state.requests.reduce((a, r) => a + r[k], 0), prompt = sum("prompt"), out = sum("output"), writing = state.requests.reduce((a, r) => a + (r.tps ? r.output / r.tps : 0), 0);
+  const chips = [[fmt.n(state.requests.length), "requests"], [fmt.n(prompt), "prompt tokens"], [prompt ? Math.round(100 * sum("cached") / prompt) + "%" : "–", "of them reused"], [fmt.n(out), "tokens written"], [writing ? fmt.tps(out / writing) : "–", "tok/s while writing"]];
+  $("r-sums").replaceChildren(...chips.map(([b, t]) => { const d = document.createElement("div"); const n = document.createElement("b"); n.className = "num"; n.textContent = b; d.append(n, t); return d; }));
 }
+$("r-head").addEventListener("click", ev => { const k = ev.target.dataset.k; if (!k) return; sortBy.dir = sortBy.k === k ? -sortBy.dir : (k === "id" || k === "endpoint" ? 1 : -1); sortBy.k = k; fillRequests(); });
 
 for (const b of document.querySelectorAll("nav button")) b.addEventListener("click", () => {
   for (const o of document.querySelectorAll("nav button")) o.setAttribute("aria-current", o === b);
@@ -462,20 +784,43 @@ for (const b of document.querySelectorAll("nav button")) b.addEventListener("cli
 
 /* Chat: the server's own OpenAI endpoint, streamed. */
 const history = [];
+const STARTS = ["Write a web page about dogs, HTML and CSS in one file", "Explain a mixture of experts in five sentences", "Write a haiku about a slow morning"];
+function emptyLog() {
+  const box = document.createElement("div"); box.className = "empty";
+  const head = document.createElement("b"); head.textContent = "Ask it something."; const sub = document.createElement("span"); sub.textContent = "Every answer shows how fast it was written, measured on this machine.";
+  const row = document.createElement("div"); row.className = "starts";
+  for (const t of STARTS) { const b = document.createElement("button"); b.type = "button"; b.textContent = t; b.addEventListener("click", () => ask(t)); row.append(b); }
+  box.append(head, sub, row); $("log").replaceChildren(box); $("c-new").hidden = true;
+}
 function bubble(cls, text) {
-  const log = $("log"); log.querySelector(".empty")?.remove();
+  const log = $("log"); log.querySelector(".empty")?.remove(); $("c-new").hidden = false;
   const d = document.createElement("div"); d.className = "msg " + cls; d.textContent = text; log.append(d); log.scrollTop = log.scrollHeight; return d;
 }
+/* Plain text, with fenced code set apart. */
+function render(box, text) {
+  box.replaceChildren(...text.split("```").map((part, i) => {
+    const el = document.createElement(i % 2 ? "pre" : "div"); if (!(i % 2)) el.className = "text";
+    el.textContent = i % 2 ? part.replace(/^[^\n]*\n/, "") : part.replace(/^\n+|\n+$/g, ""); return el;
+  }).filter(el => el.textContent));
+}
+let stop = null;
 async function ask(text) {
+  if (stop) return;
   history.push({ role: "user", content: text }); bubble("me", text);
-  const out = bubble("it", ""), t0 = performance.now(); let first = 0, n = 0, said = "";
-  const add = piece => { if (!first) first = performance.now(); n++; said += piece; out.textContent = said; $("log").scrollTop = 1e9; };
+  const out = bubble("it", ""), body = document.createElement("div"), speed = document.createElement("div"), t0 = performance.now();
+  speed.className = "speed live"; out.append(body, speed);
+  let first = 0, n = 0, said = "", usage = null, due = false;
+  const rate = now => first && now > first ? n / ((now - first) / 1000) : 0;
+  const big = v => { const b = document.createElement("b"); b.textContent = v ? fmt.tps(v) : "…"; const u = document.createElement("small"); u.textContent = "tok/s"; b.append(u); return b; };
+  const paint = () => { due = false; if (!stop) return; render(body, said); speed.replaceChildren(big(rate(performance.now()))); $("log").scrollTop = 1e9; };
+  const add = piece => { if (!first) first = performance.now(); n++; said += piece; if (!due) { due = true; requestAnimationFrame(paint); } };
+  const ctl = new AbortController(); stop = () => ctl.abort(); $("send").textContent = "Stop"; speed.append(big(0));
   try {
     if (state.demo) {
-      const words = "This page is showing sample data, so this answer is a sample too. Start kinetic serve with a model and open the address it prints: the map, the numbers and this chat then come from your own machine.".split(" ");
-      for (const w of words) { await new Promise(r => setTimeout(r, 55)); add(w + " "); }
+      const words = "This page is showing sample data, so this answer is a sample too. Start kinetic serve with a model and open the address it prints. The model view, the numbers and this chat then come from your own machine.".split(" ");
+      for (const w of words) { await new Promise(r => setTimeout(r, 66)); if (ctl.signal.aborted) break; add(w + " "); }
     } else {
-      const r = await fetch("/v1/chat/completions", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ messages: history, stream: true }) });
+      const r = await fetch("/v1/chat/completions", { method: "POST", signal: ctl.signal, headers: { "Content-Type": "application/json" }, body: JSON.stringify({ messages: history, stream: true, stream_options: { include_usage: true } }) });
       if (!r.ok) throw new Error("the server answered " + r.status);
       const reader = r.body.getReader(), dec = new TextDecoder(); let buf = "";
       for (;;) {
@@ -484,22 +829,30 @@ async function ask(text) {
         const lines = buf.split("\n"); buf = lines.pop();
         for (const line of lines) {
           if (!line.startsWith("data: ") || line === "data: [DONE]") continue;
-          const piece = JSON.parse(line.slice(6)).choices?.[0]?.delta?.content;
+          const j = JSON.parse(line.slice(6)), piece = j.choices?.[0]?.delta?.content;
+          if (j.usage) usage = j.usage;
           if (piece) add(piece);
         }
       }
     }
-    history.push({ role: "assistant", content: said });
-    const end = performance.now(), secs = Math.max(0.001, (end - (first || end)) / 1000);
-    const meta = document.createElement("span"); meta.className = "meta";
-    meta.textContent = `${n} pieces · ${fmt.tps(n / secs)} a second · first after ${fmt.secs((first || end) - t0)}`;
-    out.append(meta);
   } catch (e) {
-    out.textContent = "No answer: " + e.message + ". Check that kinetic serve is still running.";
+    if (e.name !== "AbortError") { body.textContent = "No answer: " + e.message + ". Check that kinetic serve is still running."; speed.remove(); }
   }
+  stop = null; $("send").textContent = "Send";
+  if (!said) { if (!body.textContent) out.remove(); history.pop(); return; }
+  history.push({ role: "assistant", content: said });
+  const end = performance.now(), written = usage?.completion_tokens || n, secs = Math.max(0.001, (end - first) / 1000), reused = usage?.prompt_tokens_details?.cached_tokens;
+  render(body, said); speed.className = "speed";
+  const facts = [`${fmt.n(written)} ${usage ? "tokens" : "pieces"}`, `first after ${fmt.secs(first - t0)}`, `${fmt.secs(end - t0)} in all`];
+  if (usage?.prompt_tokens) facts.push(`prompt ${fmt.n(usage.prompt_tokens)}` + (reused ? `, ${fmt.n(reused)} reused` : ""));
+  speed.replaceChildren(big(written / secs), ...facts.map(t => { const el = document.createElement("span"); el.textContent = t; return el; }));
+  $("log").scrollTop = 1e9;
 }
-$("ask").addEventListener("submit", ev => { ev.preventDefault(); const q = $("q"), text = q.value.trim(); if (!text) return; q.value = ""; ask(text); });
-$("q").addEventListener("keydown", ev => { if (ev.key === "Enter" && !ev.shiftKey) { ev.preventDefault(); $("ask").requestSubmit(); } });
+$("ask").addEventListener("submit", ev => { ev.preventDefault(); if (stop) return stop(); const q = $("q"), text = q.value.trim(); if (!text) return; q.value = ""; q.style.height = ""; ask(text); });
+$("q").addEventListener("keydown", ev => { if (ev.key === "Enter" && !ev.shiftKey) { ev.preventDefault(); if (!stop) $("ask").requestSubmit(); } });
+$("q").addEventListener("input", ev => { ev.target.style.height = "38px"; ev.target.style.height = Math.min(140, ev.target.scrollHeight) + "px"; });
+$("c-new").addEventListener("click", () => { if (stop) stop(); history.length = 0; emptyLog(); });
+emptyLog();
 
 /* The share card: drawn here, saved or copied by the person, never sent anywhere. */
 const logo = new Image(); logo.src = "kinetic.svg";
