@@ -15,6 +15,7 @@ use super::{quit, Term};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Tile {
+    Console,
     Chat,
     Models,
     Api,
@@ -32,7 +33,12 @@ const MORE: (&str, &str) = (
     "run, pull, fit, info, quantize, perplexity and the rest, with all their options",
 );
 
-const TILES: [(Tile, &str, &str); 6] = [
+const TILES: [(Tile, &str, &str); 7] = [
+    (
+        Tile::Console,
+        "Console",
+        "Serve a model and watch it work in your browser",
+    ),
     (Tile::Chat, "Chat", "Talk to a model here, in the terminal"),
     (
         Tile::Models,
@@ -134,7 +140,7 @@ struct Plan {
 }
 
 fn plan(cols: usize, rows: usize) -> Plan {
-    let grid = [3, 2].into_iter().find_map(|per: usize| {
+    let grid = [4, 3, 2].into_iter().find_map(|per: usize| {
         let w = cols.saturating_sub(4 + GUTTER * (per - 1)) / per;
         (w >= TILE_MIN).then_some((per, w.min(TILE_MAX)))
     });
@@ -162,12 +168,16 @@ fn plan(cols: usize, rows: usize) -> Plan {
     let (wordmark, tile_rows) = tried
         .find(|&(m, t)| m.size().0 + 2 <= cols && m.size().1 + grid_lines(t) <= avail)
         .unwrap_or((Wordmark::Text, plain[0]));
-    let left = avail.saturating_sub(wordmark.size().1 + grid_lines(tile_rows));
+    // the row on top goes first when even the plainest screen is too tall
+    let top = match avail.checked_sub(wordmark.size().1 + grid_lines(tile_rows)) {
+        Some(left) => 1 + left * 2 / 5,
+        None => 0,
+    };
     Plan {
         wordmark,
         grid,
         tile_rows,
-        top: 1 + left * 2 / 5,
+        top,
     }
 }
 
@@ -215,6 +225,20 @@ fn tile_row(i: usize, focused: bool, width: usize, rows: usize, r: usize, mono: 
     line
 }
 
+/// The column tile `i` starts at, in rows of `per` tiles `width` wide;
+/// a last row that is not full is centred.
+fn row_left(cols: usize, per: usize, width: usize, i: usize) -> usize {
+    let in_row = per.min(TILES.len() - i / per * per);
+    let left = cols.saturating_sub(in_row * width + GUTTER * (in_row - 1)) / 2;
+    left + (i % per) * (width + GUTTER)
+}
+
+/// The tile in the middle of the last row, where Up from the button goes.
+fn above_button(per: usize) -> usize {
+    let first = (TILES.len() - 1) / per * per;
+    first + (TILES.len() - first - 1) / 2
+}
+
 /// The whole screen at `cols` by `rows`, tile `focus` lit.
 fn layout(
     cols: usize,
@@ -239,9 +263,8 @@ fn layout(
     y += 1;
     match plan.grid {
         Some((per, width)) => {
-            let left = (cols - per * width - GUTTER * (per - 1)) / 2;
             for i in 0..TILES.len() {
-                let tx = left + (i % per) * (width + GUTTER);
+                let tx = row_left(cols, per, width, i);
                 let ty = y + (i / per) * (plan.tile_rows + 1);
                 for r in 0..plan.tile_rows {
                     let row = tile_row(i, i == focus, width, plan.tile_rows, r, mono);
@@ -350,7 +373,7 @@ pub fn show(term: &mut Term, focus: &mut usize, badge: Option<&str>) -> io::Resu
             Key::Right | Key::Tab => *focus = (*focus + 1).min(last),
             Key::Up if per == 1 => *focus = focus.saturating_sub(1),
             Key::Down if per == 1 => *focus = (*focus + 1).min(last),
-            Key::Up if *focus == last => *focus = last - per + (per - 1) / 2,
+            Key::Up if *focus == last => *focus = above_button(per),
             Key::Up => *focus = focus.saturating_sub(per),
             Key::Down if *focus + per < last => *focus += per,
             Key::Down => *focus = last,
@@ -419,7 +442,7 @@ mod tests {
         let (cols, rows) = (120, 40);
         let p = plan(cols, rows);
         let (per, width) = p.grid.unwrap();
-        let left = (cols - per * width - GUTTER * (per - 1)) / 2;
+        let left = row_left(cols, per, width, 0);
         let top = p.top + p.wordmark.size().1 + 1;
         let lines = layout(cols, rows, 0, Colors::True, None, 0, false);
         for line in &lines[top..top + p.tile_rows] {
@@ -466,9 +489,28 @@ mod tests {
     }
 
     #[test]
+    fn the_console_comes_first() {
+        assert_eq!(TILES[0].0, Tile::Console);
+        assert_eq!(TILES.len(), ICONS.len());
+    }
+
+    #[test]
+    fn a_last_row_that_is_not_full_is_centred() {
+        let (per, width) = (4, 26);
+        assert_eq!(row_left(120, per, width, 0), 3);
+        let short = row_left(120, per, width, 4);
+        let right = 120 - (short + 3 * width + 2 * GUTTER);
+        assert!(short.abs_diff(right) <= 1, "{short} {right}");
+        assert_eq!(row_left(120, per, width, 6), short + 2 * (width + GUTTER));
+        assert_eq!(above_button(4), 5);
+        assert_eq!(above_button(3), 6);
+        assert_eq!(above_button(2), 6);
+    }
+
+    #[test]
     fn the_layout_steps_down_as_the_window_shrinks() {
         assert_eq!(plan(300, 80).wordmark, Wordmark::Large);
-        assert_eq!(plan(300, 80).grid, Some((3, TILE_MAX)));
+        assert_eq!(plan(300, 80).grid, Some((4, TILE_MAX)));
         assert_eq!(plan(300, 80).tile_rows, 10);
         assert_eq!(plan(80, 24).grid.map(|g| g.0), Some(3));
         assert_eq!(plan(100, 30).wordmark, Wordmark::Small);

@@ -32,9 +32,10 @@ lists its keys.
 
 | Tile | Opens |
 |---|---|
+| Console | the model list, then [serve](#serve) on the first free port from 8080 with the [console](server.md#console) open in the browser; `o` opens it again while the model is served |
 | Chat | the model list, then a [chat](#chat) with the model picked |
 | Models | the model list, then what to do with the model: chat, serve it to apps, benchmark it, or show what the file holds |
-| API | the model list, then [serve](#serve) on the first free port from 8080, with the address to paste into OpenCode, Open WebUI or any app that takes an OpenAI base URL |
+| API | the model list, then [serve](#serve) on the first free port from 8080, with the address to paste into OpenCode, Open WebUI or any app that takes an OpenAI base URL and the console's address; `o` opens the console in the browser |
 | Benchmark | the model list, then [bench](#bench) |
 | Doctor | [doctor](#doctor) |
 | Settings | the settings below |
@@ -253,6 +254,7 @@ kinetic serve Qwen3.5-4B-Q4_K_M.gguf --mmproj Qwen3.5-4B-mmproj-F16.gguf
 | `--mmproj <FILE>` | vision projector of a multimodal model, so requests may carry images |
 | `--alias <NAME>` | model name the API reports [default: the file's name] |
 | `--api-key <KEY>` | require `Authorization: Bearer <KEY>` (or `X-Api-Key: <KEY>`) on every route but `/health`; others get 401 |
+| `--open` | open the [console](server.md#console) in the default browser once the server is listening |
 
 and the [runtime options](#runtime-options). The start-up line names the
 model, the device and the address:
@@ -276,6 +278,11 @@ gives.
 
 Any `--host` other than a loopback address makes the server reachable by
 other computers, which Kinetic warns about; pair it with `--api-key`.
+
+`--open` and the home screen's `o` open a browser only at a desktop: never
+over SSH (`SSH_CONNECTION` or `SSH_TTY` set), on Linux without `DISPLAY` or
+`WAYLAND_DISPLAY`, or with output redirected. There the console's address is
+printed instead.
 
 ## bench
 

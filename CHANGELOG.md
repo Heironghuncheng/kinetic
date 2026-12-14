@@ -17,6 +17,15 @@ the rules in [Versioning](https://veloresearch.github.io/kinetic/versioning.html
   their weights live, prompt and output speed, the last requests and a chat,
   with its data at `/console/model`, `/console/stats` and
   `/console/requests`.
+- `kinetic serve --open` opens the console in the default browser once the
+  server is listening, and only at a desktop: not over SSH, on Linux without
+  a display, or with output redirected.
+
+### Command line
+
+- A Console tile first on the home screen: it serves the model picked and
+  opens the console in the browser. The API tile shows the console's address
+  too, and `o` opens it while a model is served.
 
 ### Fixed
 

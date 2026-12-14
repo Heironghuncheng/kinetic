@@ -3,6 +3,7 @@
 mod ahead;
 mod attach;
 mod bench;
+mod browser;
 mod chat;
 mod compare;
 mod config;
@@ -132,6 +133,9 @@ enum Command {
         /// Require `Authorization: Bearer KEY` on every route but /health
         #[arg(long, value_name = "KEY")]
         api_key: Option<String>,
+        /// Open the console in the browser once the server is listening
+        #[arg(long)]
+        open: bool,
         #[command(flatten)]
         runtime: RuntimeArgs,
     },
@@ -735,6 +739,7 @@ fn run(cli: Cli) -> Result<()> {
             parallel,
             alias,
             api_key,
+            open,
             runtime,
         } => {
             signals::exit_on_stop();
@@ -760,7 +765,11 @@ fn run(cli: Cli) -> Result<()> {
                 let file = ModelFile::open(path)?;
                 let embedder = Embedder::load(file.source())?;
                 let model = Embeddings::new(&model.name, file.source().header(), embedder)?;
-                kinetic_server::serve_embeddings_with(&model, listen(model.name(), CPU)?, &options);
+                let listener = listen(model.name(), CPU)?;
+                if open {
+                    eprintln!("kinetic: an embedding model has no console to open");
+                }
+                kinetic_server::serve_embeddings_with(&model, listener, &options);
                 return Ok(());
             }
             let mmproj = mmproj.or_else(|| model.projector.clone());
@@ -773,7 +782,11 @@ fn run(cli: Cli) -> Result<()> {
                 |engine, device, technologies| {
                     let listener = listen(engine.name(), device)?;
                     eprintln!("Speed technologies {technologies}");
-                    eprintln!("Console at http://{}/console/", listener.local_addr()?);
+                    let console = browser::console_url(listener.local_addr()?);
+                    match open && browser::open(&console) {
+                        true => eprintln!("Console at {console}, opened in your browser"),
+                        false => eprintln!("Console at {console}"),
+                    }
                     kinetic_server::serve_with(engine, listener, &options);
                     Ok(())
                 },

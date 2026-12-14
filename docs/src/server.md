@@ -423,7 +423,8 @@ curl -s localhost:8080/metrics | grep -v '^#'
 ## Console
 
 Open `http://127.0.0.1:8080/console/` in a browser while a text model is
-served. The page shows the model's layers and where their weights live, how
+served, or start the server with `kinetic serve <model> --open`, or pick the
+**Console** tile on the home screen, to have it open there. The page shows the model's layers and where their weights live, how
 fast it reads prompts and writes, the last requests, and a chat on the
 server's own `/v1/chat/completions`. It is built into the binary and loads
 nothing from the network. It reads three JSON endpoints, which other tools

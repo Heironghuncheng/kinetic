@@ -6,6 +6,20 @@ use super::paint::{quadrants, Line, Rgb, GREY, LAVENDER, ORANGE, PURPLE, WHITE};
 /// Pixels across and down an icon.
 pub const ICON: (usize, usize) = (24, 12);
 
+const CONSOLE: [&str; 12] = [
+    ".lllllllllllllllllllllp.",
+    "lwwllllllllllllllllllppp",
+    "llllllllllllllllllllpppp",
+    "l......................p",
+    "l.................ww...p",
+    "l................o..o..p",
+    "l.......oo......o....o.p",
+    "l......o..o....o.......p",
+    "l.....o....o..o........p",
+    "l..ooo......oo.........p",
+    "l......................p",
+    ".pppppppppppppppppppppp.",
+];
 const CHAT: [&str; 12] = [
     "....llllllllllllllll....",
     "..llwwwlllllllllllllll..",
@@ -92,7 +106,7 @@ const SETTINGS: [&str; 12] = [
 ];
 
 /// The icons in the order of the tiles.
-pub const ICONS: [[&str; 12]; 6] = [CHAT, MODELS, API, BENCH, DOCTOR, SETTINGS];
+pub const ICONS: [[&str; 12]; 7] = [CONSOLE, CHAT, MODELS, API, BENCH, DOCTOR, SETTINGS];
 
 /// Row `row` of `icon`, in full colour when `lit`, softer otherwise; in
 /// one colour, for a terminal without colours, when `mono`.
