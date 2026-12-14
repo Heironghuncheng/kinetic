@@ -5,11 +5,11 @@ use super::attention::{Attention, KvCache};
 use super::tree::Tree;
 use super::{by_parts, output, Part};
 
-/// Attention over the positions an indexer picks (Qwen Sparse Attention).
-/// A sequence's positions fall in blocks of `ratio`; a block's index keys
-/// are averaged into one, which each query scores with its index heads.
-/// A query attends to its `top` best complete blocks and to the positions
-/// of its own incomplete block; while it sees no more than `top` complete
+/// Visits only the positions an indexer picks (Qwen Sparse Attention).
+/// Each block of `ratio` positions gets one index key, the mean of its own,
+/// letting every query score whole blocks with its index heads. A query
+/// only attends to its `top` best complete blocks and to the positions of
+/// its own incomplete block; while it sees no more than `top` complete
 /// blocks, that is every position, as in plain attention.
 pub struct SparseAttention<'a> {
     pub attention: Attention<'a>,
