@@ -275,6 +275,46 @@ fn ensemble_scores_follow_the_hits() {
     assert!(scores[1] > scores[0] + 0.3, "{scores:?}");
 }
 
+/// Slow to draft, and counts how often it was asked.
+struct Slow(std::rc::Rc<std::cell::Cell<usize>>);
+
+impl Drafter<Toy> for Slow {
+    fn propose(&mut self, _model: &Toy, _context: &[u32], limit: usize) -> Vec<u32> {
+        self.0.set(self.0.get() + 1);
+        std::thread::sleep(std::time::Duration::from_millis(1));
+        vec![0; limit]
+    }
+}
+
+/// Never has a draft.
+struct Silent;
+
+impl Drafter<Toy> for Silent {
+    fn propose(&mut self, _model: &Toy, _context: &[u32], _limit: usize) -> Vec<u32> {
+        Vec::new()
+    }
+}
+
+/// A dear source is asked now and then while a cheap one drafts further
+/// than it does, and every step where the cheap one has nothing.
+#[test]
+fn a_dear_source_is_asked_where_cheap_ones_fall_short() {
+    fn asked(cheap: Box<dyn Drafter<Toy>>) -> usize {
+        let count = std::rc::Rc::default();
+        let slow = Box::new(Slow(std::rc::Rc::clone(&count)));
+        let mut ensemble = Ensemble::new(vec![slow as Box<dyn Drafter<Toy>>, cheap]);
+        let mut context = PROMPT.to_vec();
+        for _ in 0..64 {
+            ensemble.propose_tree(&Toy, &context, 4);
+            context.push(argmax(&toy_logits(&context)));
+        }
+        count.get()
+    }
+    let seldom = asked(Box::new(Greedier));
+    assert!(seldom <= 8, "asked {seldom} times");
+    assert_eq!(asked(Box::new(Silent)), 64);
+}
+
 /// Sources that disagree make trees; verifying them whole keeps greedy and
 /// seeded output exactly plain, and gets further per pass than verifying
 /// only their leading chains.

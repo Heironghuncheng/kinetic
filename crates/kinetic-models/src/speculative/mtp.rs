@@ -95,10 +95,7 @@ impl<M: Predictor> MtpDrafter<M> {
             draft_vocab: 32768,
             // Only long matches: they beat the block on repeated text and
             // rarely misfire on new text.
-            lookup: Some(Lookup {
-                max_ngram: 4,
-                min_ngram: 3,
-            }),
+            lookup: Some(Lookup::new(3, 4)),
         })
     }
 }
