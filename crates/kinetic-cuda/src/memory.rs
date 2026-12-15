@@ -6,6 +6,7 @@ use std::rc::Rc;
 use crate::context::Context;
 use crate::driver::CuDevicePtr;
 use crate::error::{Error, Result};
+use crate::graph::legacy_call;
 use crate::stream::Stream;
 
 mod sealed {
@@ -93,6 +94,7 @@ impl<T: DeviceCopy> DeviceBuffer<T> {
             return Ok(());
         }
         let api = self.ctx.enter()?;
+        let _apart = legacy_call();
         // SAFETY: both sides hold `bytes()` bytes and `T` is plain data.
         api.check("cuMemcpyHtoD", unsafe {
             (api.memcpy_htod)(self.ptr, src.as_ptr().cast::<c_void>(), self.bytes())
@@ -106,6 +108,7 @@ impl<T: DeviceCopy> DeviceBuffer<T> {
             return Ok(());
         }
         let api = self.ctx.enter()?;
+        let _apart = legacy_call();
         // SAFETY: both sides hold `bytes()` bytes and any bytes are a valid `T`.
         api.check("cuMemcpyDtoH", unsafe {
             (api.memcpy_dtoh)(dst.as_mut_ptr().cast::<c_void>(), self.ptr, self.bytes())
@@ -120,6 +123,7 @@ impl<T: DeviceCopy> DeviceBuffer<T> {
             return Ok(());
         }
         let api = self.ctx.enter()?;
+        let _apart = legacy_call();
         // SAFETY: the range lies inside the buffer and `dst` holds as many
         // elements; any bytes are a valid `T`.
         api.check("cuMemcpyDtoH", unsafe {
@@ -139,6 +143,7 @@ impl<T: DeviceCopy> DeviceBuffer<T> {
             return Ok(());
         }
         let api = self.ctx.enter()?;
+        let _apart = legacy_call();
         // SAFETY: the range lies inside the buffer and `src` holds as many
         // elements of plain data.
         api.check("cuMemcpyHtoD", unsafe {
@@ -185,6 +190,7 @@ impl<T: DeviceCopy> DeviceBuffer<T> {
             return Ok(());
         }
         let api = self.ctx.enter()?;
+        let _apart = legacy_call();
         // SAFETY: the buffer holds `bytes()` bytes.
         api.check("cuMemsetD8", unsafe {
             (api.memset_d8)(self.ptr, 0, self.bytes())
@@ -355,6 +361,7 @@ impl<T: DeviceCopy> Drop for DeviceBuffer<T> {
             return;
         }
         if let Ok(api) = self.ctx.enter() {
+            let _apart = legacy_call();
             // SAFETY: `ptr` came from cuMemAlloc and is freed once; the driver
             // waits for kernels still using it.
             unsafe { (api.mem_free)(self.ptr) };

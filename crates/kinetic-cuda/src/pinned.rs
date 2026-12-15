@@ -8,6 +8,7 @@ use std::rc::Rc;
 use crate::context::Context;
 use crate::driver::CuDevicePtr;
 use crate::error::{Error, Result};
+use crate::graph::legacy_call;
 use crate::memory::{DeviceBuffer, DeviceCopy};
 use crate::stream::Stream;
 
@@ -153,6 +154,7 @@ impl<T: DeviceCopy> Drop for PinnedBuffer<T> {
             return;
         }
         if let Ok(api) = self.ctx.enter() {
+            let _apart = legacy_call();
             // SAFETY: `ptr` came from cuMemHostAlloc and is freed once.
             unsafe { (api.mem_free_host)(self.ptr.cast()) };
         }

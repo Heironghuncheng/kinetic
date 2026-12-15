@@ -51,8 +51,10 @@ pub fn gpu() -> Option<Gpu> {
     })
 }
 
+#[allow(dead_code)] // not every test file uses it
 pub struct Lcg(pub u64);
 
+#[allow(dead_code)]
 impl Lcg {
     pub fn next(&mut self) -> u32 {
         self.0 = self
