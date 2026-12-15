@@ -90,11 +90,6 @@ impl Kernels {
             )));
         }
         let (floor, alpha) = shape.log_scale.unwrap_or((1.0, 0.0));
-        let attend = match h.head_dim {
-            64 => &self.attend_64,
-            128 => &self.attend_128,
-            _ => &self.attend_256,
-        };
         let batch_words = batch.device().allocation();
         let [ox, oq, od] = out.outputs();
         // SAFETY: relative.wgsl takes the batch, qkv, scales and both caches
@@ -135,7 +130,7 @@ impl Kernels {
                 [(h.n_head + 2 * h.n_head_kv) as u32, rows as u32, 1],
             );
             commands.dispatch(
-                attend,
+                self.attend(h.head_dim),
                 &[
                     batch_words,
                     qkv.allocation(),
