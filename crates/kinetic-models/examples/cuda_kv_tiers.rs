@@ -10,13 +10,17 @@
 //! starts from that state, cut back to the end of the text. With
 //! `KINETIC_REFERENCE` naming the output of another run, each answer of
 //! that run is also read back here, and the margin of its tokens up to the
-//! end of the turn printed: their logit over the best other one.
+//! end of the turn printed: their logit over the best other one. With
+//! `KINETIC_SPARSE_TIMES` set, each piece also prints the device time of
+//! the sparse layers' indexer, attention and projections.
 
 use std::cell::Cell;
 use std::time::Instant;
 
 use kinetic_gguf::GgufFile;
-use kinetic_models::cuda::{CudaModel, CudaRunner, KvTiers, Placement, TierStats};
+use kinetic_models::cuda::{
+    take_sparse_times, CudaModel, CudaRunner, KvTiers, Placement, SparseTimes, TierStats,
+};
 use kinetic_models::kv_blocks::{KvRounding, Rounding};
 use kinetic_models::warm::Runner;
 use kinetic_tokenizer::Tokenizer;
@@ -91,11 +95,18 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         let at = Instant::now();
         gpu.run_greedy(&mut state, piece, false)?;
         let secs = at.elapsed().as_secs_f64();
-        let line = format!(
+        let parts = take_sparse_times();
+        let mut line = format!(
             "piece {i}: to {} tokens, {secs:.1}s, {:.1} tok/s",
             i * PIECE + piece.len(),
             piece.len() as f64 / secs
         );
+        if parts != SparseTimes::default() {
+            line += &format!(
+                "; sparse layers: indexer {:.1}s, attention {:.1}s, projections {:.1}s",
+                parts.index, parts.attention, parts.projections
+            );
+        }
         match gpu.tier_stats(&mut state, true) {
             Some(s) => {
                 println!(

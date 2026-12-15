@@ -1,3 +1,4 @@
+use std::cell::Cell;
 use std::ffi::c_uint;
 use std::ptr;
 use std::rc::Rc;
@@ -10,6 +11,16 @@ use crate::stream::Stream;
 /// CU_STREAM_CAPTURE_MODE_THREAD_LOCAL: only this thread's calls may not
 /// interfere with the capture.
 const CAPTURE_THREAD_LOCAL: c_uint = 1;
+
+thread_local! {
+    static CAPTURING: Cell<bool> = const { Cell::new(false) };
+}
+
+/// Whether this thread is recording a graph, so that work it queues does
+/// not run now.
+pub fn capturing() -> bool {
+    CAPTURING.with(Cell::get)
+}
 
 /// Recorded stream work that replays with one launch, cutting the launch
 /// cost of many small kernels.
@@ -30,7 +41,9 @@ impl Stream {
         api.check("cuStreamBeginCapture", unsafe {
             (api.stream_begin_capture)(self.raw(), CAPTURE_THREAD_LOCAL)
         })?;
+        CAPTURING.with(|c| c.set(true));
         let recorded = record();
+        CAPTURING.with(|c| c.set(false));
         let mut graph: CuGraph = ptr::null_mut();
         // SAFETY: ends the capture begun above, whatever `record` did.
         let ended = api.check("cuStreamEndCapture", unsafe {

@@ -82,7 +82,7 @@ pub use device::{driver_version, Device, DeviceInfo};
 pub use error::{Error, Result};
 pub use fold::ValueHeads;
 pub use gemv::{DeviceMatrix, GemvInput, MAX_BATCH};
-pub use graph::Graph;
+pub use graph::{capturing, Graph};
 pub use kernels::Kernels;
 pub use memory::{DeviceBuffer, DeviceCopy};
 pub use module::{Function, LaunchConfig, Module};

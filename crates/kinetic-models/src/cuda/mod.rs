@@ -44,6 +44,7 @@ mod staging;
 mod streams;
 mod target;
 mod tiers;
+mod timing;
 
 use std::cell::{Cell, RefCell};
 use std::ops::Range;
@@ -78,6 +79,7 @@ pub use lanes::{Ran, Run};
 pub use mtp::CudaMtpState;
 pub use split::Placement;
 pub use tiers::{KvTiers, TierStats};
+pub use timing::{take_sparse_times, SparseTimes};
 
 /// Most tokens one prefill pass runs on GPUs with tensor cores; a state
 /// keeps buffers for this many.

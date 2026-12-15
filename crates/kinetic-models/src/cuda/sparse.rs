@@ -5,6 +5,7 @@ use kinetic_cuda::{
 use super::attention::CudaAttention;
 use super::scratch::{Needs, Scratch};
 use super::tiers::TieredKv;
+use super::timing::Marks;
 use super::{cuda_error, Gpu, WIDE_VERIFY};
 use crate::blocks::{RopeLayout, SparseAttention};
 use crate::LoadError;
@@ -165,7 +166,11 @@ impl CudaSparse {
     ) -> kinetic_cuda::Result<()> {
         let (k, stream) = (&gpu.kernels, &gpu.stream);
         let n = batch.len();
+        let mut marks = Marks::start(gpu);
         self.attention.project(gpu, s, n)?;
+        if let Some(m) = marks.as_mut() {
+            m.mark(gpu)?;
+        }
         let mut index = s.index.take().expect("a scratch for the indexer");
         k.gemv_rows(&self.q, self.q.rows(), &s.h, 0..n, &mut index.q, stream)?;
         k.gemv_rows(&self.k, self.k.rows(), &s.h, 0..n, &mut index.k, stream)?;
@@ -180,6 +185,12 @@ impl CudaSparse {
         };
         let mixed = k
             .index(&self.shape, io, &mut state.keys, batch, stream)
+            .and_then(|keep| {
+                if let Some(m) = marks.as_mut() {
+                    m.mark(gpu)?;
+                }
+                Ok(keep)
+            })
             .and_then(|keep| match &mut state.kv {
                 SparseKv::Device(cache) => {
                     self.attention
@@ -204,7 +215,13 @@ impl CudaSparse {
             });
         s.index = Some(index);
         mixed?;
-        self.attention.output(gpu, s, n)
+        let Some(mut marks) = marks else {
+            return self.attention.output(gpu, s, n);
+        };
+        marks.mark(gpu)?;
+        self.attention.output(gpu, s, n)?;
+        marks.mark(gpu)?;
+        marks.finish()
     }
 
     /// The keys, values and index keys of the first `pos` positions, in
