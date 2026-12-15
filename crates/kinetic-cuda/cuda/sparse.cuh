@@ -49,7 +49,18 @@ struct IndexArgs {
     // Tokens of the launch, and the first of them in the batch.
     unsigned n;
     unsigned first;
+    // Positions `keys` holds as a ring, or 0 when it holds every position.
+    unsigned ring;
+    // Per-pair divisors of the rotation frequencies, or null, and the
+    // factor rotated values are scaled by.
+    const float* rope_factors;
+    float rope_mscale;
 };
+
+// Where `keys` holds the key of position `pos`.
+__device__ __forceinline__ size_t index_key_at(const IndexArgs& a, unsigned pos) {
+    return static_cast<size_t>(a.ring ? pos % a.ring : pos) * a.dim;
+}
 
 // RMS norm of one head and the NeoX rotation of its first `rope_dims` values,
 // pair j by `at[j % 3]`; block `dim` threads, thread i holding element i.
@@ -61,10 +72,13 @@ __device__ __forceinline__ float index_head(const IndexArgs& a, float v, float w
     __syncthreads();
     if (i < a.rope_dims) {
         const unsigned half = a.rope_dims / 2, j = i % half;
-        const float theta = static_cast<float>(at[j % 3]) *
-                            powf(a.rope_base, -static_cast<float>(2 * j) / static_cast<float>(a.rope_dims));
+        float theta = static_cast<float>(at[j % 3]) *
+                      powf(a.rope_base, -static_cast<float>(2 * j) / static_cast<float>(a.rope_dims));
+        if (a.rope_factors) theta /= a.rope_factors[j];
         float s, c;
         sincosf(theta, &s, &c);
+        s *= a.rope_mscale;
+        c *= a.rope_mscale;
         const float x0 = rotated[j], x1 = rotated[j + half];
         v = i == j ? x0 * c - x1 * s : x0 * s + x1 * c;
     }
@@ -80,7 +94,7 @@ extern "C" __global__ void index_prepare(IndexArgs a) {
     unsigned at[3];
     for (unsigned c = 0; c < 3; ++c) at[c] = a.grid ? a.grid[3 * t + c] : pos;
     if (h == a.heads) {
-        a.keys[static_cast<size_t>(pos) * a.dim + i] = a.k[static_cast<size_t>(t) * a.dim + i];
+        a.keys[index_key_at(a, pos) + i] = a.k[static_cast<size_t>(t) * a.dim + i];
         if (i < 3) a.positions[3 * static_cast<size_t>(pos) + i] = at[i];
         return;
     }
@@ -94,7 +108,7 @@ extern "C" __global__ void index_pool(IndexArgs a) {
     if ((pos + 1) % a.ratio != 0) return;
     const unsigned b = (pos + 1) / a.ratio - 1, first = b * a.ratio;
     float sum = 0.0f;
-    for (unsigned r = 0; r < a.ratio; ++r) sum += a.keys[static_cast<size_t>(first + r) * a.dim + i];
+    for (unsigned r = 0; r < a.ratio; ++r) sum += a.keys[index_key_at(a, first + r) + i];
     const unsigned* at = a.positions + 3 * static_cast<size_t>(first);
     const float v = index_head(a, sum / static_cast<float>(a.ratio), a.k_norm[i], at);
     a.pooled[static_cast<size_t>(b) * a.dim + i] = v;
@@ -208,4 +222,14 @@ extern "C" __global__ void index_select(IndexArgs a) {
         }
         missing = round >= missing ? 0 : missing - round;
     }
+}
+
+// grid words / 256, block 256: the blocks any of `n` tokens keeps, from
+// their masks of `words` words each.
+extern "C" __global__ void index_union(const unsigned* keep, unsigned* out, unsigned words, unsigned n) {
+    const unsigned w = blockIdx.x * blockDim.x + threadIdx.x;
+    if (w >= words) return;
+    unsigned bits = 0;
+    for (unsigned t = 0; t < n; ++t) bits |= keep[static_cast<size_t>(t) * words + w];
+    out[w] = bits;
 }

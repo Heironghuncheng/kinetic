@@ -34,6 +34,7 @@
 #include "relative.cuh"
 #include "short_conv.cuh"
 #include "sparse.cuh"
+#include "paged.cuh"
 #include "ssm.cuh"
 #include "streams.cuh"
 #include "vision.cuh"

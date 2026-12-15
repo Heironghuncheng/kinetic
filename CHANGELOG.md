@@ -19,6 +19,24 @@ the rules in [Versioning](https://veloresearch.github.io/kinetic/versioning.html
   same on a GPU. Drafting pays where the drafter's long guesses come true,
   as in edits; elsewhere RAD-1's cost rule leaves it out on GPUs where a
   wide pass still costs several plain ones.
+- XLC-1, exact long context: models whose attention picks blocks of
+  positions, such as Qwen4, keep their keys and values in RAM and, past a
+  budget, in a file, with the index keys of every block and a cache of the
+  blocks attention picks on the GPU. Picked blocks that are not there are
+  copied in before attention runs, so the answers are exactly those of a
+  run with every key and value on the GPU. It turns on by itself when the
+  keys and values would take more than a quarter of the GPU's memory;
+  `--off xlc-1` keeps them on the GPU and `--kv-dir` places the file.
+- `--kv-store kvarn2-ternary|kvarn2|q8-ternary|ternary` (experimental)
+  keeps them rounded in RAM and on disk after KVarN's Hadamard rotation and
+  balancing, for contexts that do not fit otherwise. It changes the
+  answers, is off by default, and receipts record it. `kvarn2-ternary`,
+  keys in two bits and values ternary, takes a seventh of the bytes and
+  answered five of five questions on a 36K-token text; ternary keys did
+  not, see
+  [How it is fast](https://veloresearch.github.io/kinetic/how-it-is-fast.html#xlc-1).
+- Sparse attention on CUDA takes rotary scaling (`--rope-scaling yarn`),
+  for contexts past the trained length.
 
 ### Models
 

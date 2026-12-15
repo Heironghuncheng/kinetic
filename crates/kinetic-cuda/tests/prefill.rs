@@ -123,6 +123,7 @@ fn attention_outputs(
                 scratch: &mut scratch,
                 out: &mut out,
                 keep: None,
+                paged: None,
             };
             gpu.kernels
                 .attention(params, io, &mut cache, &batch, &gpu.stream)

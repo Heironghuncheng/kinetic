@@ -49,6 +49,12 @@ impl Drop for Recording {
     }
 }
 
+/// Whether this thread is recording a graph, so that work it queues does
+/// not run now.
+pub fn capturing() -> bool {
+    RECORDS.get()
+}
+
 /// Recorded stream work that replays with one launch, cutting the launch
 /// cost of many small kernels.
 pub struct Graph {

@@ -206,7 +206,7 @@ impl CudaModel<'_> {
         let rows: usize = heads.iter().map(Range::len).sum();
         let logits = runs.iter().any(|r| r.logits);
 
-        let one_step = !self.eager
+        let one_step = self.records()
             && rows == total
             && total == runs.len()
             && flows.iter().all(|&f| f == Flow::Commit);

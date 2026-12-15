@@ -62,10 +62,7 @@ impl CudaMixer {
                 }
                 out
             }
-            (CudaMixer::Sparse(a), LayerState::Sparse(s)) => {
-                let (k, v) = save_cache(&s.kv, a.attention().window(), pos)?;
-                vec![k, v, s.keys.save(pos)?]
-            }
+            (CudaMixer::Sparse(a), LayerState::Sparse(s)) => a.save(s, pos)?,
             (CudaMixer::Ngram(g), LayerState::Ngram(s)) => {
                 let (channels, window) = g.conv();
                 let past = (0..g.context() - 1).map(|i| {
@@ -137,9 +134,7 @@ impl CudaMixer {
                 Ok(&bufs[6..])
             }
             (CudaMixer::Sparse(a), LayerState::Sparse(s)) => {
-                load_cache(&mut s.kv, a.attention().window(), pos, bufs[0], bufs[1])?;
-                s.keys.load(bufs[2])?;
-                a.pool_loaded(gpu, s, pos)?;
+                a.load(gpu, s, pos, [bufs[0], bufs[1], bufs[2]])?;
                 Ok(&bufs[3..])
             }
             (CudaMixer::Ngram(g), LayerState::Ngram(s)) => {
@@ -315,8 +310,9 @@ impl CudaModel<'_> {
         let marks = &state.marks;
         let saved = |i: usize| mark.and_then(|m| marks[m].layers[i].as_ref());
         for i in 0..self.whole_layers() {
-            if let Some(s) = saved(self.front + i) {
-                self.load_layer(&mut state.work, i, to, &s.buffers())?;
+            match saved(self.front + i) {
+                Some(s) => self.load_layer(&mut state.work, i, to, &s.buffers())?,
+                None => self.cut_sparse(&mut state.work, i, to)?,
             }
         }
         state.marks.retain(|m| m.pos <= to);
@@ -400,6 +396,21 @@ impl CudaModel<'_> {
                 join(&bufs, &held)
             })
             .collect())
+    }
+
+    /// Drops what device layer `i`'s sparse attention in `work` keeps past
+    /// `pos` tokens, in a rollback with no state of the layer to restore.
+    fn cut_sparse(&self, work: &mut Work, i: usize, pos: usize) -> kinetic_cuda::Result<()> {
+        if self.tensor {
+            return Ok(());
+        }
+        match self.device_layers(work).nth(i) {
+            Some((_, layer, LayerState::Sparse(s))) => match &layer.mixer {
+                CudaMixer::Sparse(a) => a.cut(s, pos),
+                _ => Ok(()),
+            },
+            _ => Ok(()),
+        }
     }
 
     /// Loads device layer `i`'s state in `work` from the CPU buffers

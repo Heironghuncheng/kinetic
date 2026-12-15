@@ -255,6 +255,7 @@ impl<'a> CudaDflash2<'a> {
                 scratch: &mut b.scratch,
                 out: &mut b.mixed,
                 keep: None,
+                paged: None,
             };
             k.attention(layer.params(), io, cache, &b.batch, stream)?;
         }
@@ -290,6 +291,7 @@ impl<'a> CudaDflash2<'a> {
                 scratch: &mut b.scratch,
                 out: &mut b.mixed,
                 keep: None,
+                paged: None,
             };
             k.attention(l.params(), io, cache, &b.batch, stream)?;
             k.gemv_rows(&l.o, d, &b.mixed, 0..n, &mut b.y, stream)?;

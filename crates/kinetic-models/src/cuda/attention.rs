@@ -1,6 +1,6 @@
 use kinetic_cuda::{
     AttentionIo, AttentionParams, AttentionShape, Batch, DeviceBuffer, DeviceMatrix, KeepMask,
-    KvCache, MAX_BATCH,
+    KvCache, Paged, MAX_BATCH,
 };
 
 use super::fold::CudaFolding;
@@ -160,12 +160,23 @@ impl CudaAttention {
 
     pub fn needs(&self, slots: usize) -> Needs {
         let s = &self.shape;
+        self.needs_chunks(s.scratch_len(MAX_BATCH, slots) / s.scratch_len_chunks(MAX_BATCH, 1))
+    }
+
+    /// [`CudaAttention::needs`] for tokens attending over at most `chunks`
+    /// chunks each.
+    pub fn needs_chunks(&self, chunks: usize) -> Needs {
+        let s = &self.shape;
         let kv = s.n_head_kv * s.head_dim;
         Needs {
             proj: [s.q_len(), kv, kv, s.n_head],
-            scratch: s.scratch_len(MAX_BATCH, slots),
+            scratch: s.scratch_len_chunks(MAX_BATCH, chunks),
             width: s.n_head * s.head_dim,
         }
+    }
+
+    pub fn shape(&self) -> &AttentionShape {
+        &self.shape
     }
 
     /// Reads `s.h` and leaves the projected output in `s.y`.
@@ -211,10 +222,11 @@ impl CudaAttention {
         cache: &mut KvCache,
         batch: &Batch,
     ) -> kinetic_cuda::Result<()> {
-        self.mix_keeping(gpu, s, cache, batch, None)
+        self.mix_keeping(gpu, s, cache, batch, None, None)
     }
 
-    /// [`CudaAttention::mix`] over the blocks of positions `keep` marks.
+    /// [`CudaAttention::mix`] over the blocks of positions `keep` marks,
+    /// read through `paged` when the cache holds them a block at a time.
     pub fn mix_keeping(
         &self,
         gpu: &Gpu,
@@ -222,6 +234,7 @@ impl CudaAttention {
         cache: &mut KvCache,
         batch: &Batch,
         keep: Option<KeepMask>,
+        paged: Option<Paged>,
     ) -> kinetic_cuda::Result<()> {
         let (k, stream) = (&gpu.kernels, &gpu.stream);
         let [q, keys, values, gates] = &mut s.proj;
@@ -244,6 +257,7 @@ impl CudaAttention {
             scratch: &mut s.scratch,
             out: &mut *out,
             keep,
+            paged,
         };
         k.attention(params, io, cache, batch, stream)
     }

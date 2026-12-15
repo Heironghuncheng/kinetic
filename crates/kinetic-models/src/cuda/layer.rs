@@ -30,7 +30,7 @@ pub(super) enum CudaMixer {
     /// Attention by relative distance, run by its network.
     Relative(CudaRelative),
     /// Attention over the positions an indexer picks.
-    Sparse(CudaSparse),
+    Sparse(Box<CudaSparse>),
     /// Hashed n-gram inputs, run by their model's streams.
     Ngram(CudaNgram),
 }
@@ -55,7 +55,7 @@ impl LayerState {
             LayerState::Mamba2(s) => s.size_bytes(),
             LayerState::Parallel(s) => s.iter().map(LayerState::size_bytes).sum(),
             LayerState::Relative(s) => s.size_bytes(),
-            LayerState::Sparse(s) => s.kv.size_bytes() + s.keys.size_bytes(),
+            LayerState::Sparse(s) => s.size_bytes(),
             LayerState::Ngram(s) => s.size_bytes(),
         }
     }
@@ -83,7 +83,7 @@ impl CudaMixer {
                     "attention by relative distance does not run on CUDA yet".into(),
                 ))
             }
-            Mixer::Sparse(s) => CudaMixer::Sparse(CudaSparse::upload(gpu, s)?),
+            Mixer::Sparse(s) => CudaMixer::Sparse(Box::new(CudaSparse::upload(gpu, s)?)),
             Mixer::Ngram(g) => CudaMixer::Ngram(CudaNgram::upload(gpu, g)?),
         })
     }
@@ -130,9 +130,7 @@ impl CudaMixer {
     pub fn needs(&self, state: &LayerState, rows: usize) -> Vec<Needs> {
         match (self, state) {
             (CudaMixer::Attention(a), LayerState::Attention(c)) => vec![a.needs(c.slots())],
-            (CudaMixer::Sparse(a), LayerState::Sparse(c)) => {
-                vec![a.attention().needs(c.kv.slots())]
-            }
+            (CudaMixer::Sparse(a), LayerState::Sparse(c)) => vec![a.needs(c)],
             (CudaMixer::DeltaNet(d), _) => vec![d.needs(rows)],
             (CudaMixer::ShortConv(c), _) => vec![c.needs()],
             (CudaMixer::Mamba2(m), _) => vec![m.needs(rows)],

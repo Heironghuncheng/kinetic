@@ -46,7 +46,9 @@ mod staging;
 mod streams;
 mod target;
 mod tensor;
+mod tiers;
 mod tiles;
+mod timing;
 
 use std::cell::{Cell, RefCell};
 use std::ops::Range;
@@ -82,6 +84,8 @@ pub use host::CudaRunner;
 pub use lanes::{Ran, Run};
 pub use mtp::CudaMtpState;
 pub use split::Placement;
+pub use tiers::{KvTiers, TierStats};
+pub use timing::{take_sparse_times, SparseTimes};
 
 /// Most tokens one prefill pass runs on GPUs with tensor cores; a state
 /// keeps buffers for this many.
@@ -135,6 +139,9 @@ struct Gpu {
     expanded: Expanded,
     /// Device bytes the planner leaves free.
     reserve: usize,
+    /// Where attention that selects blocks keeps its keys and values, when
+    /// off the device.
+    kv_tiers: Option<tiers::KvTiers>,
 }
 
 /// Layers that run on a further device, after those of the device before.
@@ -165,6 +172,7 @@ impl Gpu {
             cache: [KvType::F16; 2],
             expanded: Expanded::default(),
             reserve: 0,
+            kv_tiers: None,
             ctx,
         })
     }
@@ -419,6 +427,7 @@ impl<'m> CudaModel<'m> {
             gpu.reserve = placement
                 .device_reserve
                 .unwrap_or_else(|| experts::device_reserve(total));
+            gpu.kv_tiers = tiers::choose(model, context, total, &placement);
             Ok(gpu)
         };
         let gpu = device(placement.devices.first().copied().unwrap_or(0))?;
@@ -776,6 +785,38 @@ impl<'m> CudaModel<'m> {
         if let Some(o) = &self.offload {
             o.borrow_mut().stats = Stats::default();
         }
+    }
+
+    /// Whether passes of a few tokens are recorded into graphs: not with
+    /// Torque off, nor when key-value tiers read the blocks attention
+    /// picks back on the host.
+    fn records(&self) -> bool {
+        !self.eager && self.gpu.kv_tiers.is_none()
+    }
+
+    /// Where attention keeps its keys and values when off the device.
+    pub fn kv_tiers(&self) -> Option<&KvTiers> {
+        self.gpu.kv_tiers.as_ref()
+    }
+
+    /// What the key-value tiers of `state` did since it was made or its
+    /// last reset of them, over every layer.
+    pub fn tier_stats(&self, state: &mut CudaState, reset: bool) -> Option<TierStats> {
+        self.gpu.kv_tiers.as_ref()?;
+        let mut all = TierStats::default();
+        for (_, _, s) in self.device_layers(&mut state.work) {
+            if let layer::LayerState::Sparse(sparse::SparseState {
+                kv: sparse::SparseKv::Tiered(t),
+                ..
+            }) = s
+            {
+                all.add(&t.stats());
+                if reset {
+                    t.reset_stats();
+                }
+            }
+        }
+        Some(all)
     }
 
     pub fn n_vocab(&self) -> usize {
@@ -1189,7 +1230,7 @@ impl<'m> CudaModel<'m> {
                 && key.is_some()
                 && !self.routes_on_host()
                 && self.streams.is_none()
-                && !self.eager
+                && self.records()
                 && !self.unrecorded.get();
             let embed_on_device = self.front == 0 && matches!(self.embd, Embeddings::Device(_));
             let found = |state: &CudaState| state.steps.iter().position(|s| Some(s.key) == key);
@@ -1597,7 +1638,7 @@ impl<'m> CudaModel<'m> {
             let offload = self.offload.as_ref().expect("a network has experts");
             let output_norm = &self.output_norm;
             // the network takes no part in a flow: a draft's pass records too
-            let record = work.batch.len() <= MAX_BATCH && !self.eager;
+            let record = work.batch.len() <= MAX_BATCH && self.records();
             return net.queue(
                 &self.gpu,
                 &self.layers,
@@ -1610,7 +1651,7 @@ impl<'m> CudaModel<'m> {
         if let Some(st) = &self.streams {
             let offload = self.offload.as_ref().expect("streams models have experts");
             let tokens = work.batch.tokens().to_vec();
-            let record = work.batch.len() <= MAX_BATCH && !self.eager;
+            let record = work.batch.len() <= MAX_BATCH && self.records();
             return st.queue(
                 &self.gpu,
                 self.host,

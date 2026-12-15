@@ -10,8 +10,8 @@ use serde_json::{Map, Value};
 
 use crate::tech::Tech;
 use crate::{
-    library, with_engine, CacheType, Device, OffArg, Result, RopeArgs, RopeKind, RuntimeArgs,
-    SplitMode,
+    library, with_engine, CacheType, Device, KvStore, OffArg, Result, RopeArgs, RopeKind,
+    RuntimeArgs, SplitMode,
 };
 
 /// What receipts made with this engine record: the model at `path`, run on
@@ -72,6 +72,9 @@ fn settings(kind: Device, runtime: &RuntimeArgs, context: usize) -> Map<String, 
             if t != CacheType::F16 {
                 s.insert(flag.into(), flag_value(t));
             }
+        }
+        if runtime.kv_store != KvStore::F16 {
+            s.insert("kv-store".into(), flag_value(runtime.kv_store));
         }
     }
     if let Some(n) = runtime.gpu_layers {
@@ -176,6 +179,11 @@ fn check_runtime(
         cache_disk: None,
         cache_type_k: cache("cache-type-k")?,
         cache_type_v: cache("cache-type-v")?,
+        kv_dir: None,
+        kv_store: parse("kv-store")
+            .map(|v| KvStore::from_str(&v, true))
+            .transpose()?
+            .unwrap_or(KvStore::F16),
         sign_key: None,
         mlock: false,
         no_mmap: false,
