@@ -180,6 +180,12 @@ impl<'a> Dflash2<'a> {
         &self.target_layers
     }
 
+    /// Committed positions a draft attends to, back from the newest; `None`
+    /// for all of them.
+    pub fn window(&self) -> Option<usize> {
+        self.layers.first().and_then(|l| l.attention.window)
+    }
+
     /// Most tokens one draft proposes.
     pub fn max_draft(&self) -> usize {
         self.block - 1

@@ -164,14 +164,37 @@ impl CudaStreams {
 }
 
 impl CudaModel<'_> {
-    /// Whether `batches` of a prompt that commits run in tiles: not with
-    /// taps, which a tile's batches would overwrite in turn.
-    pub(super) fn tiles(&self, batches: usize) -> bool {
-        self.streams.is_some()
-            && self.taps.is_empty()
-            && self.routes_on_host()
-            && self.shards.is_empty()
-            && batches > 1
+    /// Whether prompts that commit may run in tiles.
+    pub(super) fn runs_tiles(&self) -> bool {
+        self.streams.is_some() && self.routes_on_host() && self.shards.is_empty()
+    }
+
+    /// How many of the first `batches` of a prompt that commits run in
+    /// tiles. A tile's batches overwrite each other's taps, so with taps
+    /// only the batches before the last window of positions they are read
+    /// for, and none when that window is not known.
+    pub(super) fn tiled(&self, batches: &[&[u32]]) -> usize {
+        if !self.runs_tiles() {
+            return 0;
+        }
+        let n = match (self.taps.is_empty(), self.tap_window) {
+            (true, _) => batches.len(),
+            (false, Some(window)) => {
+                let mut tail = 0;
+                let read = batches.iter().rev().take_while(|b| {
+                    let short = tail < window;
+                    tail += b.len();
+                    short
+                });
+                batches.len() - read.count()
+            }
+            (false, None) => 0,
+        };
+        if n > 1 {
+            n
+        } else {
+            0
+        }
     }
 
     /// Gives the layers lent for a prompt's tiles back to the expert cache,
@@ -191,13 +214,15 @@ impl CudaModel<'_> {
         (TILE_BYTES / (4 * width * self.batch_rows())).max(2)
     }
 
-    /// Runs the prompt `batches` in tiles, filling `out` as running them
-    /// one by one does: hidden rows for every token, the head's for the
-    /// last row, or every row with `all_rows`.
+    /// Runs `batches`, the first of a prompt of `total` tokens or all of
+    /// it, in tiles, filling `out` as running them one by one does: hidden
+    /// rows for every token, the head's for the prompt's last row, or every
+    /// row with `all_rows`.
     pub(super) fn forward_tiles(
         &self,
         state: &mut CudaState,
         batches: &[&[u32]],
+        total: usize,
         all_rows: bool,
         logits: bool,
         out: &mut Output,
@@ -209,7 +234,15 @@ impl CudaModel<'_> {
             .borrow_mut();
         // kept lent for the prompt's next call; see `give_back_layers`
         let lent = offload.lend(&self.gpu)?;
-        let ran = self.run_tiles(state, batches, all_rows, logits, out, &mut offload, lent);
+        let ran = self.run_tiles(
+            state,
+            (batches, total),
+            all_rows,
+            logits,
+            out,
+            &mut offload,
+            lent,
+        );
         if ran.is_err() {
             offload.give_back(&self.gpu)?;
         }
@@ -220,7 +253,7 @@ impl CudaModel<'_> {
     fn run_tiles(
         &self,
         state: &mut CudaState,
-        batches: &[&[u32]],
+        (batches, total): (&[&[u32]], usize),
         all_rows: bool,
         logits: bool,
         out: &mut Output,
@@ -228,7 +261,6 @@ impl CudaModel<'_> {
         lent: bool,
     ) -> kinetic_cuda::Result<()> {
         let st = self.streams.as_ref().expect("tiles need streams");
-        let total: usize = batches.iter().map(|b| b.len()).sum();
         let w = self.hidden_width();
         let tiles = tiles_of(batches, self.tile_batches());
         let tokens = |tile: &[&[u32]]| tile.iter().map(|b| b.len()).sum::<usize>();

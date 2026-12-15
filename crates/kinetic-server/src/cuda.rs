@@ -139,6 +139,7 @@ impl<'a> CudaBackend<'a> {
                 .collect::<Option<Vec<_>>>()
                 .ok_or_else(|| LoadError("the drafter was not made for this model".into()))?;
             Host::set_taps(&mut loaded, taps)?;
+            loaded.set_tap_window(d.window());
         }
         // slots on other threads share it, see the SAFETY note on Send
         #[allow(clippy::arc_with_non_send_sync)]

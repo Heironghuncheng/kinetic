@@ -250,6 +250,9 @@ pub struct CudaModel<'m> {
     /// Layer visits whose input hidden states every run returns after the
     /// final one; see [`CudaModel::set_taps`].
     taps: Vec<usize>,
+    /// Positions back from the end of a prompt whose taps are read; see
+    /// [`CudaModel::set_tap_window`].
+    tap_window: Option<usize>,
     /// The layers after `layers`, on further devices in turn; or, with
     /// `tensor`, the other devices' shares of every layer.
     shards: Vec<Shard>,
@@ -620,6 +623,7 @@ impl<'m> CudaModel<'m> {
             network,
             streams,
             taps: Vec::new(),
+            tap_window: None,
             shards,
             tensor,
             per_layer,
@@ -926,7 +930,7 @@ impl<'m> CudaModel<'m> {
         if !self.shards.is_empty() {
             return PREFILL_CALL_BATCHES * self.prefill;
         }
-        match self.tiles(2) {
+        match self.runs_tiles() {
             true => self.tile_batches() * self.prefill,
             false => self.prefill,
         }
@@ -1132,12 +1136,20 @@ impl<'m> CudaModel<'m> {
                 batches(tokens, state.pos, since.is_none(), self.batch_rows()).collect()
             }
         };
-        if since.is_none() && self.tiles(chunks.len()) {
-            self.forward_tiles(state, &chunks, all_rows, logits, &mut out)?;
-            return Ok(out);
+        let tiled = match since {
+            None => self.tiled(&chunks),
+            Some(_) => 0,
+        };
+        if tiled > 0 {
+            let total = tokens.len();
+            self.forward_tiles(state, &chunks[..tiled], total, all_rows, logits, &mut out)?;
+            done = chunks[..tiled].iter().map(|c| c.len()).sum();
+            if done == total {
+                return Ok(out);
+            }
         }
         self.give_back_layers()?;
-        let mut at = 0;
+        let mut at = tiled;
         while at < chunks.len() {
             // Two passes that read no logits run at once where they can.
             if let Some(o) = &self.overlap {
@@ -1330,6 +1342,13 @@ impl<'m> CudaModel<'m> {
         }
         self.taps = visits;
         Ok(())
+    }
+
+    /// Says that only the taps of a prompt's last `window` positions are
+    /// read, as by a drafter attending to that window: the batches before
+    /// them may then run in tiles, without taps.
+    pub fn set_tap_window(&mut self, window: Option<usize>) {
+        self.tap_window = window;
     }
 
     /// Copies the hidden rows of the batch just run in `work` to `out`, as
