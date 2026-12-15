@@ -46,6 +46,21 @@ impl<'a> Matrix<'a> {
         }
     }
 
+    /// Rows `range`, as their own matrix: rows are independent in every
+    /// weight type, so a tensor that joins several projections splits
+    /// into them.
+    ///
+    /// Panics if `range` reaches past the last row.
+    pub fn rows(&self, range: std::ops::Range<usize>) -> Matrix<'a> {
+        let n = self.row_bytes();
+        Matrix {
+            ty: self.ty,
+            data: &self.data[range.start * n..range.end * n],
+            rows: range.len(),
+            cols: self.cols,
+        }
+    }
+
     pub fn row(&self, r: usize) -> &'a [u8] {
         let n = self.row_bytes();
         &self.data[r * n..(r + 1) * n]

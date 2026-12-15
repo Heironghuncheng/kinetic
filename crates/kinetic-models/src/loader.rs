@@ -126,6 +126,44 @@ impl<'a> Loader<'a> {
         Ok(Matrix::new(t.ty, self.file.tensor_data(t), rows, cols))
     }
 
+    /// A 2-D weight that stores several projections of the same input one
+    /// after another, as one matrix of `rows[i]` outputs each.
+    pub fn split_rows<const N: usize>(
+        &self,
+        name: &str,
+        cols: usize,
+        rows: [usize; N],
+    ) -> Result<[Matrix<'a>; N], LoadError> {
+        let m = self.matrix(name, cols, rows.iter().sum())?;
+        let mut at = 0;
+        Ok(rows.map(|n| {
+            at += n;
+            m.rows(at - n..at)
+        }))
+    }
+
+    /// Projections a file stores either joined in `fused`, as
+    /// [`Loader::split_rows`] reads them, or each in its own tensor of
+    /// `parts`, with the names of the tensors read.
+    pub fn fused_or_split<const N: usize>(
+        &self,
+        fused: &str,
+        parts: [&str; N],
+        cols: usize,
+        rows: [usize; N],
+    ) -> Result<(Vec<String>, [Matrix<'a>; N]), LoadError> {
+        if self.header().tensor(fused).is_some() {
+            return Ok((vec![fused.into()], self.split_rows(fused, cols, rows)?));
+        }
+        let matrices: Vec<Matrix<'a>> = parts
+            .iter()
+            .zip(rows)
+            .map(|(name, n)| self.matrix(name, cols, n))
+            .collect::<Result<_, _>>()?;
+        let matrices = matrices.try_into().expect("one matrix per part");
+        Ok((parts.map(String::from).into(), matrices))
+    }
+
     /// A 3-D weight of `count` matrices with `cols` inputs and `rows`
     /// outputs each.
     pub fn experts(
