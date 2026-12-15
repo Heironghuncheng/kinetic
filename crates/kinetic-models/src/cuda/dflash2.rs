@@ -158,8 +158,9 @@ impl CudaDraftLayer {
         }
     }
 
-    fn slots(&self) -> usize {
-        self.shape.window.map_or(usize::MAX, |w| w + ROWS)
+    /// Cache entries for a context of `context` positions.
+    fn slots(&self, context: usize) -> usize {
+        self.shape.window.unwrap_or(context) + ROWS
     }
 }
 
@@ -197,7 +198,7 @@ impl<'a> CudaDflash2<'a> {
     ) -> kinetic_cuda::Result<Self> {
         let gpu = &model.gpu;
         let first = &w.layers[0];
-        let slots = first.slots().min(model.context + ROWS);
+        let slots = first.slots(model.context);
         let caches = w
             .layers
             .iter()
