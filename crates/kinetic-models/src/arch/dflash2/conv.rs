@@ -7,7 +7,7 @@ use kinetic_quant::Matrix;
 /// Row `r` mixes rows `r - t` of the same block, `t < taps`, each channel
 /// with a base weight of its own plus a correction its group of channels
 /// shares.
-pub(super) struct Conv<'a> {
+pub(crate) struct Conv<'a> {
     /// Per side (input, output), then per tap, one weight per channel.
     pub base: Vec<f32>,
     /// The input to the corrections: per side, per tap, one per group.

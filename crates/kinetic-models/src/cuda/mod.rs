@@ -19,6 +19,7 @@
 
 mod attention;
 mod delta_net;
+mod dflash2;
 mod expand;
 mod experts;
 mod ffn;
@@ -71,6 +72,7 @@ use scratch::{Scratch, Spare, Work};
 use staging::Staging;
 use streams::CudaStreams;
 
+pub use dflash2::CudaDflash2;
 pub use experts::{Plan, PoolPlan, Stats};
 pub use host::CudaRunner;
 pub use lanes::{Ran, Run};
@@ -237,6 +239,9 @@ pub struct CudaModel<'m> {
     network: Option<CudaNetwork>,
     /// Runs `layers` in a model whose residual is kept as several streams.
     streams: Option<CudaStreams>,
+    /// Layer visits whose input hidden states every run returns after the
+    /// final one; see [`CudaModel::set_taps`].
+    taps: Vec<usize>,
     /// The layers after `layers`, on further devices in turn.
     shards: Vec<Shard>,
     per_layer: Option<CudaPerLayer>,
@@ -523,6 +528,7 @@ impl<'m> CudaModel<'m> {
             layers,
             network,
             streams,
+            taps: Vec::new(),
             shards,
             per_layer,
             rows,
@@ -545,6 +551,7 @@ impl<'m> CudaModel<'m> {
                 moes,
                 &expert_visits(model),
                 placement.expert_cache,
+                placement.drafter_bytes,
             )?));
             if cuda.routes_on_host() {
                 model.page_in_experts();
@@ -574,6 +581,7 @@ impl<'m> CudaModel<'m> {
         moes: Vec<Moe<'m>>,
         visits: &[usize],
         cache: Option<usize>,
+        drafter: usize,
     ) -> Result<Offload<'m>, LoadError> {
         let (before, _) = self.gpu.ctx.memory_info().map_err(cuda_error)?;
         let mut state = self.new_dense_state().map_err(cuda_error)?;
@@ -583,7 +591,7 @@ impl<'m> CudaModel<'m> {
         let (free, _) = self.gpu.ctx.memory_info().map_err(cuda_error)?;
         // many small buffers take more than their bytes
         let state_bytes = state.work.size_bytes().max(before.saturating_sub(free));
-        let need = self.gpu.reserve;
+        let need = self.gpu.reserve + drafter;
         let mut budget = free.saturating_sub(need);
         let mut search = BudgetSearch::new(need);
         let mut placed = 0;
@@ -1110,9 +1118,26 @@ impl<'m> CudaModel<'m> {
     }
 
     /// Values per token of the hidden rows a run returns: the head's input,
-    /// then what only the prediction block reads.
+    /// the taps, then what only the prediction block reads.
     fn hidden_width(&self) -> usize {
-        self.n_embd + self.host.mtp_streams_width()
+        self.n_embd * (1 + self.taps.len()) + self.host.mtp_streams_width()
+    }
+
+    /// Makes every run also return, in each hidden row after the final
+    /// state, the input the token mixer of each layer visit in `visits`
+    /// reads, as [`Model::set_taps`] does on the host. Only models whose
+    /// residual is kept as several streams have taps on CUDA.
+    pub fn set_taps(&mut self, visits: Vec<usize>) -> Result<(), LoadError> {
+        if self.streams.is_none() && !visits.is_empty() {
+            return Err(LoadError(
+                "taps run on CUDA only in models with a residual of several streams".into(),
+            ));
+        }
+        if visits.iter().any(|&v| v >= self.layers.len()) {
+            return Err(LoadError("a tap past the last layer".into()));
+        }
+        self.taps = visits;
+        Ok(())
     }
 
     /// Copies the hidden rows of the batch just run in `work` to `out`, as
@@ -1120,24 +1145,30 @@ impl<'m> CudaModel<'m> {
     fn read_hidden(&self, work: &Work, out: &mut [f32]) -> kinetic_cuda::Result<()> {
         let (d, w) = (self.n_embd, self.host.mtp_streams_width());
         let head = work.scratch.h.values();
-        if w == 0 {
+        let tapped = self.taps.len() * d;
+        if w == 0 && tapped == 0 {
             return head.copy_range_to(0, out);
         }
-        let n = out.len() / (d + w);
-        let (mut h, mut wide) = (vec![0.0; n * d], vec![0.0; n * w]);
+        let n = out.len() / (d + tapped + w);
+        let (mut h, mut taps, mut wide) =
+            (vec![0.0; n * d], vec![0.0; n * tapped], vec![0.0; n * w]);
         head.copy_range_to(0, &mut h)?;
         let streams = work
             .streams
             .as_ref()
             .expect("a state of a model with streams");
-        streams.read(&mut wide)?;
-        for ((row, h), wide) in out
-            .chunks_exact_mut(d + w)
-            .zip(h.chunks_exact(d))
-            .zip(wide.chunks_exact(w))
-        {
-            row[..d].copy_from_slice(h);
-            row[d..].copy_from_slice(wide);
+        if tapped > 0 {
+            streams.read_taps(n, d, &mut taps)?;
+        }
+        if w > 0 {
+            streams.read(&mut wide)?;
+        }
+        for (r, row) in out.chunks_exact_mut(d + tapped + w).enumerate() {
+            row[..d].copy_from_slice(&h[r * d..][..d]);
+            for (j, plane) in taps.chunks_exact(n * d).enumerate() {
+                row[d * (1 + j)..][..d].copy_from_slice(&plane[r * d..][..d]);
+            }
+            row[d + tapped..].copy_from_slice(&wide[r * w..][..w]);
         }
         Ok(())
     }
@@ -1291,6 +1322,24 @@ impl<'m> CudaModel<'m> {
         k.argmax(&s.logits, vocab, m, &mut s.greedy, stream)
     }
 
+    /// Queues the output head over `rows` of `h`, at most [`MAX_BATCH`],
+    /// into `logits`; `folded` takes the rows first when the head was
+    /// stored folded.
+    fn queue_rows_head(
+        &self,
+        h: &kinetic_cuda::GemvInput,
+        rows: Range<usize>,
+        folded: &mut kinetic_cuda::GemvInput,
+        logits: &mut DeviceBuffer<f32>,
+    ) -> kinetic_cuda::Result<()> {
+        let h = match &self.head_folding {
+            Some(f) => f.fold(&self.gpu, h, std::slice::from_mut(folded), rows.end)?,
+            None => h,
+        };
+        let (k, stream) = (&self.gpu.kernels, &self.gpu.stream);
+        k.gemv_rows(self.head(), self.n_vocab(), h, rows, logits, stream)
+    }
+
     /// Queues one pass over the batch in `work`, which holds `tokens`.
     fn queue(&self, work: &mut Work, tokens: &[u32], flow: Flow) -> kinetic_cuda::Result<()> {
         self.embed(work, tokens)?;
@@ -1338,6 +1387,7 @@ impl<'m> CudaModel<'m> {
                 &tokens,
                 flow,
                 record,
+                &self.taps,
             );
         }
         let n = work.batch.len();

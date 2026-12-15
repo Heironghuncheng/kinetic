@@ -40,6 +40,11 @@ pub(super) struct StreamBuffers {
     /// Per batch length, the parts of a pass over that many tokens,
     /// recorded once.
     graphs: Vec<Vec<Graph>>,
+    /// The input the token mixer of each tapped layer visit read, one
+    /// plane of `rows` rows per tap, and the visits they were made for.
+    taps: DeviceBuffer<f32>,
+    tapped: Vec<usize>,
+    rows: usize,
 }
 
 impl CudaMix {
@@ -108,6 +113,9 @@ impl CudaStreams {
             weights: f32s(s.count)?,
             gate: f32s(s.width())?,
             graphs: Vec::new(),
+            taps: DeviceBuffer::new(&gpu.ctx, 1)?,
+            tapped: Vec::new(),
+            rows,
         })
     }
 
@@ -138,7 +146,8 @@ impl CudaStreams {
     /// scratch. The host reads each layer's routing back when some experts
     /// live off the device; with `record`, the work between two read-backs
     /// runs as a graph the state keeps for batches of this length, recorded
-    /// the first time.
+    /// the first time. The input the token mixer of each visit in `taps`
+    /// reads is kept for [`StreamBuffers::read_taps`].
     #[allow(clippy::too_many_arguments)]
     pub fn queue(
         &self,
@@ -150,6 +159,7 @@ impl CudaStreams {
         tokens: &[u32],
         flow: Flow,
         record: bool,
+        taps: &[usize],
     ) -> kinetic_cuda::Result<()> {
         let n = work.batch.len();
         let Work {
@@ -161,6 +171,8 @@ impl CudaStreams {
             ..
         } = work;
         let b = streams.as_mut().expect("a state of a model with streams");
+        b.set_taps(gpu, taps, self.shape.d)?;
+        let slots = tap_slots(taps, &self.mixes);
         let experts = experts.as_mut().expect("a state of an expert model");
         for ((layer, state), host) in layers.iter().zip(states.iter_mut()).zip(&model.layers) {
             if let (CudaMixer::Ngram(g), LayerState::Ngram(st), Mixer::Ngram(host)) =
@@ -203,7 +215,7 @@ impl CudaStreams {
                     scratch: &mut *scratch,
                     batch,
                 };
-                self.part(gpu, layers, &routed, part, run, offload, flow)
+                self.part(gpu, layers, (&routed, &slots), part, run, offload, flow)
             };
             if replay {
                 graphs[part].launch(&gpu.stream)?;
@@ -224,13 +236,14 @@ impl CudaStreams {
     /// experts gathered into its output and added to the streams, or the
     /// streams made for the first part, the layers between, and the second
     /// one up to its scores and their read-back; the head's mix after the
-    /// last.
+    /// last. `slots` gives each layer the taps its token mixer's input goes
+    /// to.
     #[allow(clippy::too_many_arguments)]
     fn part(
         &self,
         gpu: &Gpu,
         layers: &[CudaLayer],
-        routed: &[usize],
+        (routed, slots): (&[usize], &[Vec<usize>]),
         part: usize,
         run: Part,
         offload: &Offload,
@@ -271,6 +284,11 @@ impl CudaStreams {
                 continue;
             };
             self.mix(gpu, before_mixer, b, &mut s.h, n)?;
+            for &slot in &slots[i] {
+                let at = slot * b.rows * shape.d;
+                b.taps
+                    .copy_from_device(at, s.h.values(), 0..n * shape.d, stream)?;
+            }
             layer.mixer.forward(gpu, s, state, flow, batch)?;
             k.stream_add(shape, &mut b.wide, &s.y, &b.weights, n, stream)?;
             self.mix(gpu, before_ffn, b, &mut s.h, n)?;
@@ -293,7 +311,45 @@ struct Part<'a> {
     batch: &'a Batch,
 }
 
+/// For each layer, the taps its token mixer's input goes to: those of its
+/// own visit and of the input layers' visits just before it.
+fn tap_slots(taps: &[usize], mixes: &[Option<[CudaMix; 2]>]) -> Vec<Vec<usize>> {
+    let mut slots = vec![Vec::new(); mixes.len()];
+    let mut waiting = Vec::new();
+    for (i, mix) in mixes.iter().enumerate() {
+        waiting.push(i);
+        if mix.is_some() {
+            slots[i] = (0..taps.len())
+                .filter(|&j| waiting.contains(&taps[j]))
+                .collect();
+            waiting.clear();
+        }
+    }
+    slots
+}
+
 impl StreamBuffers {
+    /// Makes room for the taps of `taps`, dropping the parts recorded
+    /// without them.
+    fn set_taps(&mut self, gpu: &Gpu, taps: &[usize], d: usize) -> kinetic_cuda::Result<()> {
+        if self.tapped == taps {
+            return Ok(());
+        }
+        self.graphs.clear();
+        self.taps = DeviceBuffer::new(&gpu.ctx, (taps.len() * self.rows * d).max(1))?;
+        self.tapped = taps.to_vec();
+        Ok(())
+    }
+
+    /// Copies what each tap kept of the first `n` rows of the last batch to
+    /// `out`, a plane of `n` rows per tap.
+    pub fn read_taps(&self, n: usize, d: usize, out: &mut [f32]) -> kinetic_cuda::Result<()> {
+        for (j, plane) in out.chunks_exact_mut(n * d).enumerate() {
+            self.taps.copy_range_to(j * self.rows * d, plane)?;
+        }
+        Ok(())
+    }
+
     /// Copies the streams of the first rows of the last batch, as many as
     /// `out` holds, to `out`.
     pub fn read(&self, out: &mut [f32]) -> kinetic_cuda::Result<()> {
@@ -307,6 +363,7 @@ impl StreamBuffers {
             &self.inject,
             &self.weights,
             &self.gate,
+            &self.taps,
         ];
         4 * f32s.iter().map(|b| b.len()).sum::<usize>()
             + gemv_bytes(&self.normed)

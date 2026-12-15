@@ -40,6 +40,7 @@ mod dry;
 mod dspark;
 mod ensemble;
 mod filters;
+mod host;
 mod logprobs;
 mod lookup;
 mod mtp;
@@ -52,13 +53,14 @@ mod target;
 #[cfg(test)]
 mod tests;
 
-pub use companion::{find_companion, load_companion, Companion, CompanionDrafter};
+pub use companion::{companion_taps, find_companion, load_companion, Companion, CompanionDrafter};
 pub use cost::Costs;
 pub use dflash2::Dflash2Companion;
 pub use draft::Draft;
 pub use dry::dry_breakers;
 pub use dspark::DsparkCompanion;
 pub use ensemble::Ensemble;
+pub use host::Host;
 pub use logprobs::{Logprobs, TokenLogprob};
 pub use lookup::Lookup;
 pub use mtp::{MtpDrafter, Predictor};

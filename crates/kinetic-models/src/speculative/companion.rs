@@ -4,8 +4,8 @@ use kinetic_gguf::{Gguf, GgufFile, TensorSource};
 
 use super::dflash2::Dflash2Companion;
 use super::dspark::DsparkCompanion;
-use super::{Draft, Drafter, Lookup};
-use crate::{Dflash2, Dspark, LoadError, Model};
+use super::{Draft, Drafter, Host, Lookup, Target};
+use crate::{Dflash2, Dspark, LoadError};
 
 /// A drafter that belongs to a target model: it reads hidden states the
 /// target returns for every kept token and drafts the tokens after an
@@ -71,33 +71,30 @@ pub struct CompanionDrafter<'a> {
 impl<'a> CompanionDrafter<'a> {
     /// Makes `model` return the hidden states `companion` reads with every
     /// run; fails when the companion was not made for the model.
-    pub fn new(companion: Box<dyn Companion + 'a>, model: &mut Model) -> Result<Self, LoadError> {
-        let unfit = || LoadError("the drafter was not made for this model".into());
-        let final_state = model.n_layers();
-        let layers: Vec<usize> = match companion.reads_layer_outputs() {
-            true => companion
-                .target_layers()
-                .iter()
-                .map(|&l| model.visit_after(l).ok_or_else(unfit))
-                .collect::<Result<_, _>>()?,
-            false => companion.target_layers().to_vec(),
-        };
-        if companion.n_embd() != model.n_embd()
-            || companion.vocab() != model.n_vocab()
-            || layers.iter().any(|&l| l > final_state)
-        {
-            return Err(unfit());
+    pub fn new<M: Host>(
+        companion: Box<dyn Companion + 'a>,
+        model: &mut M,
+    ) -> Result<Self, LoadError> {
+        model.set_taps(companion_taps(&*companion, model)?)?;
+        CompanionDrafter::tapped(companion, model)
+    }
+
+    /// Drafts with `companion` on `model`, which must already return the
+    /// hidden states [`companion_taps`] gives.
+    pub fn tapped<M: Host>(
+        companion: Box<dyn Companion + 'a>,
+        model: &M,
+    ) -> Result<Self, LoadError> {
+        let taps = companion_taps(&*companion, model)?;
+        if model.taps() != taps.as_slice() {
+            return Err(LoadError(
+                "the model does not return the hidden states the drafter reads".into(),
+            ));
         }
-        let inner: Vec<usize> = layers
+        let slots = visits(&*companion, model)?
             .iter()
-            .copied()
-            .filter(|&l| l < final_state)
+            .map(|l| taps.iter().position(|i| i == l).map_or(0, |i| i + 1))
             .collect();
-        let slots = layers
-            .iter()
-            .map(|l| inner.iter().position(|i| i == l).map_or(0, |i| i + 1))
-            .collect();
-        model.set_taps(inner);
         Ok(CompanionDrafter {
             companion,
             slots,
@@ -109,28 +106,65 @@ impl<'a> CompanionDrafter<'a> {
 
     /// The companion's tokens after the last of `context` and their
     /// chances, when every token before it is committed.
-    fn draft(&mut self, model: &Model, context: &[u32], limit: usize) -> Vec<(u32, f32)> {
+    fn draft<M: Host>(&mut self, model: &M, context: &[u32], limit: usize) -> Vec<(u32, f32)> {
         let c = &mut self.companion;
         match context.last() {
             Some(&anchor) if c.committed() > 0 && c.committed() + 1 == context.len() => {
                 let n = limit.min(c.max_draft());
-                c.draft(anchor, n, &|t| model.first_layer_input(&[t]), &|h| {
-                    model.draft_logits(h, model.n_vocab())
+                c.draft(anchor, n, &|t| model.embedding(t), &|h| {
+                    model.head_logits(h)
                 })
             }
             _ => Vec::new(),
         }
     }
 
-    fn lookup(&mut self, model: &Model, context: &[u32], limit: usize) -> Vec<u32> {
+    fn lookup<M: Target>(&mut self, model: &M, context: &[u32], limit: usize) -> Vec<u32> {
         self.lookup.as_mut().map_or_else(Vec::new, |l| {
-            Drafter::<Model>::propose(l, model, context, limit)
+            Drafter::<M>::propose(l, model, context, limit)
         })
     }
 }
 
-impl<'m> Drafter<Model<'m>> for CompanionDrafter<'_> {
-    fn observe(&mut self, model: &Model<'m>, tokens: &[u32], hidden: &[f32]) {
+/// The layer visits of `model` whose input hidden states `companion` reads,
+/// in its order, the number of layers standing for the final state.
+fn visits(companion: &dyn Companion, model: &impl Host) -> Result<Vec<usize>, LoadError> {
+    let unfit = || LoadError("the drafter was not made for this model".into());
+    let final_state = model.n_layers();
+    let layers: Vec<usize> = match companion.reads_layer_outputs() {
+        true => companion
+            .target_layers()
+            .iter()
+            .map(|&l| model.visit_after(l).ok_or_else(unfit))
+            .collect::<Result<_, _>>()?,
+        false => companion.target_layers().to_vec(),
+    };
+    if companion.n_embd() != model.n_embd()
+        || companion.vocab() != model.n_vocab()
+        || layers.iter().any(|&l| l > final_state)
+    {
+        return Err(unfit());
+    }
+    Ok(layers)
+}
+
+/// The taps `model` needs for `companion`: the visits it reads besides the
+/// final state.
+pub fn companion_taps(
+    companion: &dyn Companion,
+    model: &impl Host,
+) -> Result<Vec<usize>, LoadError> {
+    let final_state = model.n_layers();
+    let mut taps: Vec<usize> = visits(companion, model)?
+        .into_iter()
+        .filter(|&l| l < final_state)
+        .collect();
+    taps.dedup();
+    Ok(taps)
+}
+
+impl<M: Host> Drafter<M> for CompanionDrafter<'_> {
+    fn observe(&mut self, model: &M, tokens: &[u32], hidden: &[f32]) {
         if tokens.is_empty() {
             return;
         }
@@ -144,7 +178,7 @@ impl<'m> Drafter<Model<'m>> for CompanionDrafter<'_> {
         self.companion.commit(&features);
     }
 
-    fn propose(&mut self, model: &Model<'m>, context: &[u32], limit: usize) -> Vec<u32> {
+    fn propose(&mut self, model: &M, context: &[u32], limit: usize) -> Vec<u32> {
         let copied = self.lookup(model, context, limit);
         if !copied.is_empty() {
             return copied;
@@ -155,7 +189,7 @@ impl<'m> Drafter<Model<'m>> for CompanionDrafter<'_> {
             .collect()
     }
 
-    fn propose_tree(&mut self, model: &Model<'m>, context: &[u32], limit: usize) -> Draft {
+    fn propose_tree(&mut self, model: &M, context: &[u32], limit: usize) -> Draft {
         let copied = self.lookup(model, context, limit);
         if !copied.is_empty() {
             return Draft::chain(copied);
@@ -170,7 +204,7 @@ impl<'m> Drafter<Model<'m>> for CompanionDrafter<'_> {
         draft
     }
 
-    fn reset(&mut self, _model: &Model<'m>) {
+    fn reset(&mut self, _model: &M) {
         self.companion.reset();
     }
 }

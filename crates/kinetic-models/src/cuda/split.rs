@@ -45,6 +45,9 @@ pub struct Placement {
     /// head. Empty means device 0 alone. A device may be named twice, which
     /// splits the layers on it as if over two, for testing the split.
     pub devices: Vec<usize>,
+    /// Device bytes the cache of routed experts leaves free on the first
+    /// device for a drafter loaded beside the model.
+    pub drafter_bytes: usize,
 }
 
 /// What [`upload_layers`] fits a run of layers beside.

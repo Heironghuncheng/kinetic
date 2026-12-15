@@ -10,7 +10,7 @@
 //! from a fused projection of the target's hidden states there; the block's
 //! rows attend to the latest window of those and to the rows before them.
 
-mod conv;
+pub(crate) mod conv;
 mod selector;
 
 use kinetic_cpu::{matmul, matmul_many, pool, rms_norm};
@@ -27,12 +27,12 @@ const ARCH: &str = "dflash2";
 
 /// A DFlash2 drafter with weights borrowed from its file.
 pub struct Dflash2<'a> {
-    d: usize,
-    eps: f32,
-    layers: Vec<DraftLayer<'a>>,
-    fc: Matrix<'a>,
-    fc_norm: Vec<f32>,
-    output_norm: Vec<f32>,
+    pub(crate) d: usize,
+    pub(crate) eps: f32,
+    pub(crate) layers: Vec<DraftLayer<'a>>,
+    pub(crate) fc: Matrix<'a>,
+    pub(crate) fc_norm: Vec<f32>,
+    pub(crate) output_norm: Vec<f32>,
     selector: Selector<'a>,
     /// The target's layers after which the drafter reads hidden states.
     target_layers: Vec<usize>,
@@ -42,13 +42,13 @@ pub struct Dflash2<'a> {
     vocab: usize,
 }
 
-struct DraftLayer<'a> {
-    attn_norm: Vec<f32>,
-    attention: Attention<'a>,
-    attn_conv: Conv<'a>,
-    ffn_norm: Vec<f32>,
-    ffn: SwiGlu<'a>,
-    ffn_conv: Conv<'a>,
+pub(crate) struct DraftLayer<'a> {
+    pub attn_norm: Vec<f32>,
+    pub attention: Attention<'a>,
+    pub attn_conv: Conv<'a>,
+    pub ffn_norm: Vec<f32>,
+    pub ffn: SwiGlu<'a>,
+    pub ffn_conv: Conv<'a>,
 }
 
 impl<'a> Dflash2<'a> {
@@ -266,7 +266,31 @@ impl<'a> Dflash2<'a> {
         (0..n).for_each(|_| x.extend_from_slice(&mask));
         let hidden = self.backbone(state, x);
         let rows = &hidden[self.d..];
-        self.selector.walk(anchor, rows, &head(rows))
+        let logits = head(rows);
+        let k = self.selector.top_k;
+        let candidates: Vec<(u32, f32)> = logits
+            .chunks_exact(logits.len() / n)
+            .flat_map(|row| selector::top(row, k))
+            .collect();
+        self.select(anchor, rows, &candidates)
+    }
+
+    /// Candidates the target's head gives each block row, best first: the
+    /// number [`Dflash2::select`] takes.
+    pub fn candidates(&self) -> usize {
+        self.selector.top_k
+    }
+
+    /// The path the selector walks after `anchor` through the rows of the
+    /// drafter's normalized output `hidden`, whose candidates under the
+    /// target's head, [`Dflash2::candidates`] a row, are `candidates`.
+    pub fn select(
+        &self,
+        anchor: u32,
+        hidden: &[f32],
+        candidates: &[(u32, f32)],
+    ) -> Vec<(u32, f32)> {
+        self.selector.walk(anchor, hidden, candidates)
     }
 
     fn norm_rows(&self, x: &mut [f32], w: &[f32]) {

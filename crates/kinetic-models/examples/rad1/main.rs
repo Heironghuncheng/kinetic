@@ -16,8 +16,13 @@
 //!
 //! `drafters` is a comma-separated list of `lookup|session|mtp|all|server`,
 //! by default `server,server+free`; `server` is what the server drafts
-//! with. With a temperature, prompt `i` is sampled with seed `i` both ways.
-//! `gpu` needs `--features cuda`.
+//! with. With a temperature, prompt `i` is sampled with seed `i` both ways,
+//! or with `RAD1_SAMPLING=top_k,top_p,seed` with those settings and no
+//! repeat penalty. `gpu` needs `--features cuda`.
+//!
+//! A drafter that belongs to the model, given in `RAD1_COMPANION` or found
+//! beside the model file, adds `companion`, drafting alone, and
+//! `companion-server`, competing with the server's drafters.
 
 #[path = "../common/mod.rs"]
 mod common;
@@ -27,9 +32,11 @@ use std::time::Instant;
 
 use kinetic_gguf::GgufFile;
 use kinetic_models::speculative::{
-    Costs, Decoder, Drafter, Ensemble, Greedy, Lookup, MtpDrafter, Policy, Predictor, Sampler,
+    companion_taps, find_companion, Companion, CompanionDrafter, Costs, Decoder, Dflash2Companion,
+    Drafter, Ensemble, Greedy, Host, Lookup, MtpDrafter, Policy, Predictor, Sampler, Sampling,
     SessionIndex, Tally, Target,
 };
+use kinetic_models::Dflash2;
 use kinetic_tokenizer::Tokenizer;
 
 use common::{plain, sampling, Run};
@@ -38,8 +45,28 @@ struct Args {
     n: usize,
     drafters: Vec<String>,
     temperature: f32,
+    /// Top-k, top-p and seed of every sampled run, in place of the defaults.
+    sampling: Option<(usize, f32, u64)>,
     show: bool,
 }
+
+impl Args {
+    fn sampling(&self, prompt: usize) -> Sampling {
+        match self.sampling {
+            Some((top_k, top_p, seed)) => Sampling {
+                temperature: self.temperature,
+                top_k,
+                top_p,
+                seed: Some(seed),
+                ..Sampling::default()
+            },
+            None => sampling(self.temperature, prompt as u64),
+        }
+    }
+}
+
+/// Makes a fresh companion drafter for each decoder.
+type Companions<'a> = Option<&'a dyn Fn() -> Box<dyn Companion + 'a>>;
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     let mut args = std::env::args().skip(1);
@@ -56,16 +83,37 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         .collect();
     let temperature: f32 = args.next().map_or(Ok(0.0), |s| s.parse())?;
     let chosen = args.next().unwrap_or_else(|| "chat,edit,agent".into());
+    let sampling = match std::env::var("RAD1_SAMPLING") {
+        Ok(s) => {
+            let parts: Vec<&str> = s.split(',').collect();
+            let [k, p, seed] = parts[..] else {
+                return Err("RAD1_SAMPLING is top_k,top_p,seed".into());
+            };
+            Some((k.parse()?, p.parse()?, seed.parse()?))
+        }
+        Err(_) => None,
+    };
     let args = Args {
         n,
         drafters,
         temperature,
+        sampling,
         show: std::env::var_os("RAD1_SHOW").is_some(),
     };
 
     let file = GgufFile::open(&path)?;
     let tokenizer = Tokenizer::from_gguf(file.header())?;
-    let model = kinetic_models::load(&file)?;
+    let mut model = kinetic_models::load(&file)?;
+    let explicit = std::env::var_os("RAD1_COMPANION").map(std::path::PathBuf::from);
+    let companion_path = find_companion(path.as_ref(), file.header(), explicit.as_deref())?;
+    let companion_file = companion_path.as_ref().map(GgufFile::open).transpose()?;
+    let drafter = companion_file
+        .as_ref()
+        .map(|f| Dflash2::load(f))
+        .transpose()?;
+    if let Some(path) = &companion_path {
+        println!("companion {}", path.display());
+    }
     let workloads: Vec<(&str, Vec<Vec<u32>>)> = workloads::all()
         .into_iter()
         .filter(|w| chosen.split(',').any(|c| c == w.name))
@@ -84,14 +132,26 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let decode = |t: &[u32]| tokenizer.decode(t);
 
     match device.as_str() {
-        "cpu" => run(
-            &model,
-            || model.new_state(),
-            &workloads,
-            &args,
-            stop,
-            decode,
-        ),
+        "cpu" => {
+            if let Some(file) = &companion_file {
+                let probe = Dflash2Companion::new(Dflash2::load(file)?);
+                model.set_taps(companion_taps(&probe, &model)?);
+            }
+            let file = companion_file.as_ref();
+            let make = || -> Box<dyn Companion + '_> {
+                let d = Dflash2::load(file.expect("a companion file")).expect("the drafter loads");
+                Box::new(Dflash2Companion::new(d))
+            };
+            let companions: Companions = drafter.is_some().then_some(&make);
+            run(
+                &model,
+                || model.new_state(),
+                &workloads,
+                &args,
+                (stop, decode),
+                companions,
+            )
+        }
         #[cfg(feature = "cuda")]
         "gpu" => {
             let longest = workloads
@@ -99,7 +159,23 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 .flat_map(|(_, p)| p.iter().map(Vec::len))
                 .max()
                 .unwrap_or(0);
-            let gpu = kinetic_models::cuda::CudaModel::load(&model, longest + args.n + 16)?;
+            use kinetic_models::cuda::{CudaDflash2, CudaModel, Placement};
+            let placement = Placement {
+                drafter_bytes: drafter.as_ref().map_or(0, CudaDflash2::device_bytes),
+                ..Placement::default()
+            };
+            let mut gpu = CudaModel::load_with(&model, longest + args.n + 16, placement)?;
+            if let Some(file) = &companion_file {
+                let probe = Dflash2Companion::new(Dflash2::load(file)?);
+                let taps = companion_taps(&probe, &gpu)?;
+                Host::set_taps(&mut gpu, taps)?;
+            }
+            let gpu = gpu;
+            let make = || -> Box<dyn Companion + '_> {
+                let d = drafter.as_ref().expect("a drafter");
+                Box::new(CudaDflash2::new(&gpu, d).expect("the drafter fits the GPU"))
+            };
+            let companions: Companions = drafter.is_some().then_some(&make);
             let state = || gpu.new_state().expect("GPU state");
             // untimed, so that the experts' pages and cache are warm for both
             plain(
@@ -110,7 +186,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 32,
                 stop,
             );
-            run(&gpu, state, &workloads, &args, stop, decode);
+            run(&gpu, state, &workloads, &args, (stop, decode), companions);
             if let Some(stats) = gpu.stats() {
                 println!("experts: {stats}");
             }
@@ -120,13 +196,13 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     Ok(())
 }
 
-fn run<M: Predictor>(
+fn run<'a, M: Predictor + Host + 'a>(
     model: &M,
     new_state: impl Fn() -> M::State,
     workloads: &[(&str, Vec<Vec<u32>>)],
     args: &Args,
-    stop: impl Fn(u32) -> bool + Copy,
-    decode: impl Fn(&[u32]) -> String,
+    (stop, decode): (impl Fn(u32) -> bool + Copy, impl Fn(&[u32]) -> String),
+    companions: Companions<'a>,
 ) {
     let generate = |prompt: usize,
                     ids: &[u32],
@@ -137,7 +213,7 @@ fn run<M: Predictor>(
             (false, None) => plain(model, &mut Greedy, &mut state, ids, args.n, stop),
             (false, Some(d)) => speculative(model, &mut Greedy, d, &mut state, ids, args.n, stop),
             (true, decoder) => {
-                let mut sampler = Sampler::new(sampling(args.temperature, prompt as u64));
+                let mut sampler = Sampler::new(args.sampling(prompt));
                 match decoder {
                     None => plain(model, &mut sampler, &mut state, ids, args.n, stop),
                     Some(d) => speculative(model, &mut sampler, d, &mut state, ids, args.n, stop),
@@ -163,7 +239,7 @@ fn run<M: Predictor>(
                 .for_each(|r| println!("---\n{}\n---", decode(&r.tokens)));
         }
         for drafter in &args.drafters {
-            let Some(mut decoder) = decoder(model, drafter) else {
+            let Some(mut decoder) = decoder(model, drafter, companions) else {
                 println!("{drafter:>12}: not available");
                 continue;
             };
@@ -284,20 +360,35 @@ fn losses(t: &Tally) -> String {
 }
 
 /// A decoder drafting with `name`; see the module documentation.
-fn decoder<'a, M: Predictor + 'a>(
+fn decoder<'a, M: Predictor + Host + 'a>(
     model: &M,
     name: &str,
+    companions: Companions<'a>,
 ) -> Option<Decoder<Box<dyn Drafter<M> + 'a>>> {
     let (base, verify) = match name.split_once('+') {
         Some((base, verify)) => (base, Some(verify)),
         None => (name, None),
     };
+    let companion = || -> Option<CompanionDrafter<'a>> {
+        let mut c = CompanionDrafter::tapped(companions?(), model).ok()?;
+        c.lookup = None;
+        Some(c)
+    };
     let mut decoder = match base {
-        "server" => {
+        "companion" => {
+            let drafter: Box<dyn Drafter<M> + 'a> = Box::new(companion()?);
+            let mut decoder = Decoder::new(drafter);
+            decoder.max_pause = 0;
+            decoder
+        }
+        "server" | "companion-server" => {
             let mut sources: Vec<Box<dyn Drafter<M> + 'a>> = vec![
                 Box::new(Lookup::default()),
                 Box::new(SessionIndex::default()),
             ];
+            if base == "companion-server" {
+                sources.push(Box::new(companion()?));
+            }
             let block = (!model.mtp_on_host()).then(|| MtpDrafter::new(model));
             let has_mtp = block.as_ref().is_some_and(Option::is_some);
             if let Some(mut mtp) = block.flatten() {

@@ -15,23 +15,26 @@ pub(super) struct Selector<'a> {
 }
 
 impl Selector<'_> {
-    /// The greedy path after `anchor` through rows of `hidden` whose logits
-    /// under the target's head are `logits`, each token with the chance
-    /// the selector gives it among its row's candidates.
-    pub fn walk(&self, anchor: u32, hidden: &[f32], logits: &[f32]) -> Vec<(u32, f32)> {
+    /// The greedy path after `anchor` through rows of `hidden` whose best
+    /// tokens under the target's head and their logits are `candidates`,
+    /// `top_k` a row, each token with the chance the selector gives it
+    /// among its row's candidates.
+    pub fn walk(&self, anchor: u32, hidden: &[f32], candidates: &[(u32, f32)]) -> Vec<(u32, f32)> {
         let rank = self.proj.rows;
         let rows = hidden.len() / self.proj.cols;
-        let vocab = logits.len() / rows;
         let mut projected = vec![0.0; rows * rank];
         matmul(&self.proj, hidden, &mut projected);
         let mut prev = anchor;
         let mut path = Vec::with_capacity(rows);
-        for (h, row) in projected.chunks_exact(rank).zip(logits.chunks_exact(vocab)) {
+        for (h, row) in projected
+            .chunks_exact(rank)
+            .zip(candidates.chunks_exact(self.top_k))
+        {
             let mut code = self.code(&self.pred, prev);
             code.iter_mut().zip(h).for_each(|(c, h)| *c *= h);
-            let scores: Vec<(u32, f32)> = top(row, self.top_k)
-                .into_iter()
-                .map(|(t, logit)| (t, logit + dot(&code, &self.code(&self.succ, t))))
+            let scores: Vec<(u32, f32)> = row
+                .iter()
+                .map(|&(t, logit)| (t, logit + dot(&code, &self.code(&self.succ, t))))
                 .collect();
             let best = scores
                 .iter()
@@ -55,7 +58,7 @@ impl Selector<'_> {
 
 /// The `k` largest values of `row` and their indices, largest first; the
 /// lower index first among equals.
-pub(super) fn top(row: &[f32], k: usize) -> Vec<(u32, f32)> {
+pub(crate) fn top(row: &[f32], k: usize) -> Vec<(u32, f32)> {
     let mut best: Vec<(u32, f32)> = Vec::with_capacity(k + 1);
     for (i, &v) in row.iter().enumerate() {
         if best.len() == k && best[k - 1].1 >= v {
