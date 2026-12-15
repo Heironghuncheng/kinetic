@@ -94,6 +94,47 @@ better. Measured on a laptop with a Ryzen 5 6600H (6 cores, DDR5) and an RTX
 Prompt processing on the GPU (`pp512`) is an area where llama.cpp is ahead
 today; it is on the [roadmap](roadmap.md).
 
+## Qwen4 35B A3B on a 6 GB GPU (15.12.2026 build)
+
+The numbers in the release notes of Kinetic 0.1.1 (15.12.2026), measured on
+the laptop above (RTX 3060 Laptop GPU, 6 GB; 16 GB of RAM) with Ora
+Computing's `Qwen4-35B-A3B-Ora-2.6bpw` (both parts of the GGUF in one folder),
+nothing else running and the model file already in memory (run each test
+once before the one you keep: the first read of a 23 GB file comes from disk).
+
+| | llama.cpp | Kinetic |
+|---|---:|---:|
+| Prompt, pp512 | 161.8 | 340.0 |
+| Generation, tg128 | 25.4 | 45.4 |
+| A 600-token web page through the server, new prompt | 29.4, 34.9 with MTP drafts | 41.1 |
+| First edit (`kinetic bench`) | | 51.1 |
+| Repeated edit (`kinetic bench`) | | 93.7 |
+
+llama.cpp build b13077 with CUDA. The plain tests, with the expert split
+tried at three depths (30 was the fastest; 26 and 34 were slower):
+
+```sh
+llama-bench -m Qwen4-35B-A3B-Ora-2.6bpw-00001-of-00002.gguf -ngl 999 -fa 1 -ncmoe 26,30,34 -p 512 -n 128 -r 1
+kinetic bench Qwen4-35B-A3B-Ora-2.6bpw-00001-of-00002.gguf --device cuda -r 1
+```
+
+The server row sends the same greedy chat request to each server after one
+other request to warm it up, and measures generated tokens over the time
+from the first to the last streamed token, on the same client:
+
+```sh
+llama-server -m Qwen4-35B-A3B-Ora-2.6bpw-00001-of-00002.gguf -ngl 999 -ncmoe 30 -fa on -c 32768 -ctk q8_0 -ctv q8_0 --spec-type draft-mtp
+kinetic serve Qwen4-35B-A3B-Ora-2.6bpw-00001-of-00002.gguf --device cuda -c 32768
+```
+
+The request: "Write a one-page website about dogs: index.html with a header,
+three dog breeds (name, a short description, a fact each) and a footer, and
+the CSS in a style tag. Output only the HTML.", `max_tokens` 600,
+`temperature` 0. llama.cpp accepted 88% of its MTP drafts; without
+`--spec-type` it gave 29.4. Kinetic ran with its defaults (RAD-1, no drafter
+file named). Both are single runs: numbers within a few percent of each other
+are within noise.
+
 ## Share your numbers
 
 Results from other hardware are welcome. Open a
