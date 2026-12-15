@@ -96,7 +96,8 @@ __device__ __forceinline__ void attn_flash_impl(const AttnArgs& a, unsigned n) {
         }
         cp_async_commit();
     };
-    load_tile(lo, 0);
+    const unsigned first = attn_next_kept(a, t0, last, lo, hi, KV);
+    if (first < hi) load_tile(first, 0);
 
     // Rows g and g + 8 of the warp: their positions, first visible keys and
     // queries as A fragments, one per 16 dims.
@@ -134,9 +135,10 @@ __device__ __forceinline__ void attn_flash_impl(const AttnArgs& a, unsigned n) {
     float o[VD / 8][4] = {};
     float m[2] = {-CUDART_INF_F, -CUDART_INF_F}, l[2] = {0.0f, 0.0f};
 
-    for (unsigned k0 = lo, buf = 0; k0 < hi; k0 += KV, buf ^= 1) {
-        if (k0 + KV < hi) {
-            load_tile(k0 + KV, buf ^ 1);
+    for (unsigned k0 = first, buf = 0, next; k0 < hi; k0 = next, buf ^= 1) {
+        next = attn_next_kept(a, t0, last, k0 + KV, hi, KV);
+        if (next < hi) {
+            load_tile(next, buf ^ 1);
             cp_async_wait<1>();
         } else {
             cp_async_wait<0>();

@@ -87,6 +87,35 @@ __device__ __forceinline__ bool attn_kept(const AttnArgs& a, unsigned t, unsigne
     return (a.keep[static_cast<size_t>(t) * a.keep_words + b / 32] >> (b % 32)) & 1u;
 }
 
+// The first tile of `len` positions from `p`, which is on that grid, and
+// below `hi` that holds a position some token from `t0` to `last` of the
+// launch keeps, or `hi`. Tiles none keeps would add only exact zeros to the
+// running sums of large batches, so skipping them changes no bit. Every
+// thread of the block calls it and gets the same answer.
+__device__ unsigned attn_next_kept(const AttnArgs& a, unsigned t0, unsigned last, unsigned p, unsigned hi,
+                                   unsigned len) {
+    __shared__ unsigned found;
+    if (!a.keep) return p;
+    while (p < hi) {
+        const unsigned b = p / a.keep_ratio, w = b / 32;
+        __syncthreads();
+        if (threadIdx.x == 0) found = 0;
+        __syncthreads();
+        unsigned bits = 0;
+        for (unsigned t = t0 + threadIdx.x; t <= last; t += blockDim.x)
+            bits |= a.keep[static_cast<size_t>(t) * a.keep_words + w];
+        bits &= ~0u << (b % 32);
+        if (bits) atomicOr(&found, bits);
+        __syncthreads();
+        if (found) {
+            const unsigned kept = (w * 32 + __ffs(found) - 1) * a.keep_ratio;
+            return max(p, kept / len * len);
+        }
+        p = ((w + 1) * 32 * a.keep_ratio) / len * len;
+    }
+    return hi;
+}
+
 __device__ __forceinline__ unsigned attn_slot(const AttnArgs& a, unsigned pos) {
     if (a.window) return pos % a.slots;
     if (a.blocks) return a.blocks[pos / a.keep_ratio] * a.keep_ratio + pos % a.keep_ratio;
