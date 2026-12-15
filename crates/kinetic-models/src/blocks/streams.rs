@@ -18,7 +18,8 @@ pub struct Streams<'a> {
     pub eps: f32,
 }
 
-/// Takes a layer's index and the mean of the streams before it.
+/// Takes a layer visit's index and the input its token mixer reads, mixed
+/// from the streams; an input layer's visit takes the next layer's.
 pub type Tap<'t> = dyn FnMut(usize, &[f32]) + 't;
 
 /// One mix of the streams into a block's input.
@@ -83,8 +84,8 @@ impl StreamMix<'_> {
 impl Streams<'_> {
     /// Runs the embeddings `x` of `tokens`, one row of `d` per token, from
     /// position `pos0`, or at the rotary positions `grid`, through `layers`
-    /// and returns the streams after the last one. With `tap`, the mean of
-    /// the streams before each layer goes to it.
+    /// and returns the streams after the last one. With `tap`, the input
+    /// each layer's token mixer reads goes to it.
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn forward(
         &self,
@@ -104,24 +105,28 @@ impl Streams<'_> {
             .flat_map(|row| std::iter::repeat_n(row, count).flatten())
             .copied()
             .collect();
+        let mut inputs = Vec::new();
         for (i, (layer, state)) in layers.iter().zip(states).enumerate() {
-            if let Some(tap) = tap.as_mut() {
-                tap(i, &self.mean(&wide, d));
-            }
             if let (Mixer::Ngram(input), MixerState::Ngram(s)) = (&layer.mixer, &mut *state) {
                 input.forward(&mut wide, tokens, tree, s);
+                inputs.push(i);
                 continue;
             }
             let mixes = self.mixes[i]
                 .as_ref()
                 .expect("every layer but an input has its mixes");
-            self.layer(mixes, layer, &mut wide, pos0, grid, tree, state);
+            let h = self.layer(mixes, layer, &mut wide, pos0, grid, tree, state);
+            if let Some(tap) = tap.as_mut() {
+                inputs.drain(..).chain([i]).for_each(|v| tap(v, &h));
+            }
+            inputs.clear();
         }
         wide
     }
 
     /// Runs `layer`, whose mixes are `mixes`, on the streams `wide` of
-    /// tokens from position `pos0`, or at the rotary positions `grid`.
+    /// tokens from position `pos0`, or at the rotary positions `grid`, and
+    /// returns the input its token mixer read.
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn layer(
         &self,
@@ -132,14 +137,15 @@ impl Streams<'_> {
         grid: Option<&[[usize; 3]]>,
         tree: Option<&Tree>,
         state: &mut MixerState,
-    ) {
+    ) -> Vec<f32> {
         let (count, eps) = (self.count, self.eps);
-        let (h, w) = before_mixer.mix(wide, count, eps);
-        let y = layer.mixer.forward(&h, pos0, grid, tree, state);
+        let (input, w) = before_mixer.mix(wide, count, eps);
+        let y = layer.mixer.forward(&input, pos0, grid, tree, state);
         add(wide, &y, &w, count);
         let (h, w) = before_ffn.mix(wide, count, eps);
         let y = layer.feed_forward(&h, &h, eps);
         add(wide, &y, &w, count);
+        input
     }
 
     /// The output head's input from the streams `wide`.
@@ -150,17 +156,6 @@ impl Streams<'_> {
     /// The output head's input from the streams `wide` through `head`.
     pub(crate) fn head_with(&self, head: &StreamMix, wide: &[f32]) -> Vec<f32> {
         head.mix(wide, self.count, self.eps).0
-    }
-
-    /// The mean of the streams of every row.
-    fn mean(&self, wide: &[f32], d: usize) -> Vec<f32> {
-        wide.chunks_exact(d * self.count)
-            .flat_map(|row| {
-                (0..d).map(move |j| {
-                    (0..self.count).map(|s| row[s * d + j]).sum::<f32>() / self.count as f32
-                })
-            })
-            .collect()
     }
 }
 

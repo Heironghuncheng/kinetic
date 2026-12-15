@@ -3,6 +3,7 @@
 //! list.
 
 pub(crate) mod bert;
+pub(crate) mod dflash2;
 pub(crate) mod dspark;
 pub(crate) mod falcon_h1;
 pub(crate) mod gemma4;

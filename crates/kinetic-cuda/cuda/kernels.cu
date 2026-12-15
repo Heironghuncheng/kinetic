@@ -10,6 +10,7 @@
 #include "delta_scan.cuh"
 #include "delta_scan_f32.cuh"
 #include "depth.cuh"
+#include "draft.cuh"
 #include "embed.cuh"
 #include "exchange.cuh"
 #include "gemm.cuh"

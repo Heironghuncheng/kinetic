@@ -280,6 +280,7 @@ fn quantizable(t: &TensorInfo) -> bool {
         "time_mix_decay_w2.weight",
         "time_mix_lerp_fused.weight",
         "attn_rel_b.weight",
+        "_conv_base.weight",
     ];
     t.dims.iter().filter(|&&d| d > 1).count() >= 2
         && name.ends_with("weight")

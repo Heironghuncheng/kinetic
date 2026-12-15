@@ -40,8 +40,9 @@ kept      n      +      1      ;      \n         4 accepted + 1 = 5 tokens, 1 pa
 
 ### Where the guesses come from
 
-RAD-1 needs no separate draft model. It runs several cheap sources side by
-side and lets whichever has lately been right most propose the next draft:
+RAD-1 needs no separate draft model, though it uses one a model has. It runs
+several sources side by side and lets whichever has lately been right most
+propose the next draft:
 
 - **The context.** The tokens that followed the last occurrence of the
   current few tokens, as in prompt lookup decoding. Right whenever the
@@ -55,6 +56,22 @@ side and lets whichever has lately been right most propose the next draft:
   from the model's hidden state, in the spirit of Medusa (Cai et al., 2024)
   and EAGLE (Li et al., 2024). `kinetic info` shows `prediction yes` for such
   files.
+- **A drafter published for the model.** Some models have block drafters
+  trained for them that read the model's hidden states after a few of its
+  layers and propose a whole block of tokens in one pass. Kinetic runs
+  DFlash2 drafters (the method of the DFlash2 report, with SGLang and
+  SpecForge as the reference implementation), such as RadixArk's
+  `Qwen4-35B-A3B-Dflash2` for Qwen4-35B-A3B: five layers wrapped in short
+  convolutions along the block, the model's own output head for each row's
+  best candidates, and a small selector that picks a path through them. On
+  a CUDA GPU it runs beside the model on the same device. A drafter file
+  whose name contains `dflash2` beside the model is found by itself;
+  `--model-draft <FILE>` names one. `scripts/dflash2_to_gguf.py` converts
+  the published safetensors to one GGUF file, and
+  `kinetic quantize <file> <out> Q8_0` makes the Q8_0 copy to use: half
+  the size, and the same drafts on a GPU, which runs BF16 weights as Q8_0.
+  The drafter reads, after each of its target layers, the input the next
+  layer's token mixer takes from the model's residual streams.
 
 A draft can branch into a tree of alternatives, all checked in the same
 pass, with each row seeing only its own path (as in SpecInfer, Miao et al.,

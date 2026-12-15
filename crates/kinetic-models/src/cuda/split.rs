@@ -54,6 +54,9 @@ pub struct Placement {
     /// With `tensor`, runs prompt passes one at a time instead of two at
     /// once; the results are the same, only slower.
     pub one_pass: bool,
+    /// Device bytes the cache of routed experts leaves free on the first
+    /// device for a drafter loaded beside the model.
+    pub drafter_bytes: usize,
 }
 
 /// What [`upload_layers`] fits a run of layers beside.

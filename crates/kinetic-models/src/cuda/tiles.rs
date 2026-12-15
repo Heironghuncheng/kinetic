@@ -143,7 +143,10 @@ impl CudaStreams {
             scratch,
             batch,
         };
-        self.advance(gpu, layers, routed, part, &mut run, offload, Flow::Commit)?;
+        // tiles run only without taps; see `CudaModel::tiles`
+        let untapped = vec![Vec::new(); layers.len()];
+        let slots = (routed, &untapped[..]);
+        self.advance(gpu, layers, slots, part, &mut run, offload, Flow::Commit)?;
         let Some(&l) = routed.get(part) else {
             return Ok(());
         };
@@ -161,9 +164,14 @@ impl CudaStreams {
 }
 
 impl CudaModel<'_> {
-    /// Whether `batches` of a prompt that commits run in tiles.
+    /// Whether `batches` of a prompt that commits run in tiles: not with
+    /// taps, which a tile's batches would overwrite in turn.
     pub(super) fn tiles(&self, batches: usize) -> bool {
-        self.streams.is_some() && self.routes_on_host() && self.shards.is_empty() && batches > 1
+        self.streams.is_some()
+            && self.taps.is_empty()
+            && self.routes_on_host()
+            && self.shards.is_empty()
+            && batches > 1
     }
 
     /// Gives the layers lent for a prompt's tiles back to the expert cache,

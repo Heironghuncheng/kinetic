@@ -42,13 +42,14 @@ impl Companion for DsparkCompanion<'_> {
     }
 
     fn draft(
-        &self,
+        &mut self,
         anchor: u32,
-        embedding: &[f32],
         n: usize,
+        embed: &dyn Fn(u32) -> Vec<f32>,
         head: &dyn Fn(&[f32]) -> Vec<f32>,
     ) -> Vec<(u32, f32)> {
-        self.dspark.draft(&self.state, anchor, embedding, n, head)
+        self.dspark
+            .draft(&self.state, anchor, &embed(anchor), n, head)
     }
 
     fn reset(&mut self) {

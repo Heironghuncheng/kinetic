@@ -10,7 +10,7 @@ use kinetic_models::{LoadError, Model, State};
 
 use crate::backend::{Backend, Job, Timings};
 use crate::cpu::CpuBackend;
-use crate::drafter::{self, Source};
+use crate::drafter::{self, SendDrafter, Source};
 use crate::sequence::{self, Run, Sequence, PREFILL_CHUNK};
 use crate::Place;
 
@@ -26,7 +26,7 @@ use crate::Place;
 pub struct VulkanBackend<'a> {
     gpu: VulkanModel<'a>,
     model: &'a Model<'a>,
-    decoder: Decoder<Ensemble<Source<VulkanModel<'a>>>>,
+    decoder: Decoder<Ensemble<Source<VulkanModel<'a>, SendDrafter<'a, VulkanModel<'a>>>>>,
     cached: Option<Sequence<VulkanState>>,
     /// Whether `cached` ends with tokens a reply ran as decode steps.
     replied: bool,

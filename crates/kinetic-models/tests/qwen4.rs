@@ -6,8 +6,10 @@
 mod inkling_tiny;
 
 use kinetic_gguf::{GgufFile, TensorType, Value};
-use kinetic_models::speculative::argmax;
-use kinetic_models::Input;
+use kinetic_models::speculative::{
+    argmax, Companion, CompanionDrafter, Costs, Decoder, Dflash2Companion, Greedy, Policy,
+};
+use kinetic_models::{Dflash2, Input};
 
 use inkling_tiny::{write, Memory, Tensor};
 
@@ -358,6 +360,145 @@ fn an_image_runs_the_same_in_any_batches() {
     for (g, w) in got.iter().zip(&want) {
         assert!((g - w).abs() < 1e-5, "{got:?} against {want:?}");
     }
+}
+
+/// A DFlash2 drafter of the tiny model's width, weights made like the
+/// model's, reading the streams after layers 0 and 2.
+fn tiny_drafter() -> Memory {
+    let (d, ff, kv, groups) = (D, 4, 4, D / 2);
+    let mut t: Vec<(String, Vec<u64>)> = [
+        ("fc.weight", vec![2 * d, d]),
+        ("fc_norm.weight", vec![d]),
+        ("output_norm.weight", vec![d]),
+        ("selector_proj.weight", vec![d, 3]),
+        ("selector_pred.weight", vec![3, VOCAB]),
+        ("selector_succ.weight", vec![3, VOCAB]),
+    ]
+    .into_iter()
+    .map(|(n, d)| (n.to_string(), d))
+    .collect();
+    for i in 0..2 {
+        let mut add = |name: &str, dims: Vec<u64>| t.push((format!("blk.{i}.{name}"), dims));
+        add("attn_norm.weight", vec![d]);
+        add("attn_q.weight", vec![d, 8]);
+        add("attn_k.weight", vec![d, kv]);
+        add("attn_v.weight", vec![d, kv]);
+        add("attn_output.weight", vec![8, d]);
+        add("attn_q_norm.weight", vec![4]);
+        add("attn_k_norm.weight", vec![4]);
+        add("ffn_norm.weight", vec![d]);
+        add("ffn_gate.weight", vec![d, ff]);
+        add("ffn_up.weight", vec![d, ff]);
+        add("ffn_down.weight", vec![ff, d]);
+        for conv in ["attn_conv", "ffn_conv"] {
+            add(&format!("{conv}_base.weight"), vec![d, 2, 2]);
+            add(&format!("{conv}_proj.weight"), vec![d, 2 * 2 * groups]);
+        }
+    }
+    let tensors: Vec<Tensor> = t
+        .into_iter()
+        .enumerate()
+        .map(|(k, (name, dims))| {
+            let n: u64 = dims.iter().product();
+            let shift = if name.contains("norm") || name.contains("base") {
+                1.0
+            } else {
+                0.0
+            };
+            let bytes = (0..n as usize)
+                .flat_map(|i| {
+                    let v = (((i * (2 * k + 5)) % 13) as f32 - 6.0) * 0.09 + shift;
+                    v.to_le_bytes()
+                })
+                .collect();
+            (name, dims, TensorType::F32, bytes)
+        })
+        .collect();
+    let keys = vec![
+        ("embedding_length", Value::U32(D as u32)),
+        ("block_count", Value::U32(2)),
+        ("feed_forward_length", Value::U32(ff as u32)),
+        ("attention.head_count", Value::U32(2)),
+        ("attention.head_count_kv", Value::U32(1)),
+        ("attention.key_length", Value::U32(4)),
+        ("attention.value_length", Value::U32(4)),
+        ("attention.layer_norm_rms_epsilon", Value::F32(1e-6)),
+        ("attention.sliding_window", Value::U32(5)),
+        ("attention.causal", Value::Bool(true)),
+        ("rope.freq_base", Value::F32(10000.0)),
+        ("rope.dimension_count", Value::U32(4)),
+        ("vocab_size", Value::U32(VOCAB as u32)),
+        ("block_size", Value::U32(4)),
+        (
+            "target_layers",
+            Value::Array(vec![Value::U32(0), Value::U32(2)]),
+        ),
+        ("mask_token_id", Value::U32(10)),
+        ("conv_kernel", Value::U32(2)),
+        ("conv_group_size", Value::U32(2)),
+        ("selector.rank", Value::U32(3)),
+        ("selector.top_k", Value::U32(3)),
+    ];
+    write("dflash2", keys, &tensors)
+}
+
+/// The visit after a layer skips the n-gram input, a drafter committed in
+/// pieces drafts what one committed at once drafts, and speculative greedy
+/// decoding with it gives plain greedy decoding's tokens.
+#[test]
+fn a_dflash2_drafter_drafts_and_changes_no_token() {
+    let (target, drafter) = (tiny(), tiny_drafter());
+    let mut model = kinetic_models::load(&target).unwrap();
+    assert_eq!(
+        (0..4).map(|l| model.visit_after(l)).collect::<Vec<_>>(),
+        [Some(1), Some(3), Some(4), None]
+    );
+
+    let flash = Dflash2::load(&drafter).unwrap();
+    let width = 2 * D as usize;
+    let features: Vec<f32> = (0..9 * width).map(|i| (i % 7) as f32 * 0.3 - 1.0).collect();
+    let embed = |t: u32| model.first_layer_input(&[t]);
+    let head = |h: &[f32]| model.draft_logits(h, VOCAB as usize);
+    let (mut whole, mut pieces) = (flash.new_state(), flash.new_state());
+    flash.commit(&mut whole, &features);
+    flash.commit(&mut pieces, &features[..4 * width]);
+    flash.commit(&mut pieces, &features[4 * width..]);
+    let draft = flash.draft(&mut whole, 3, 3, embed, head);
+    assert_eq!(draft.len(), 3);
+    assert_eq!(flash.draft(&mut pieces, 3, 3, embed, head), draft);
+    assert_eq!(flash.draft(&mut whole, 3, 3, embed, head), draft);
+
+    let plain = {
+        let mut state = model.new_state();
+        let mut context = TOKENS[..5].to_vec();
+        let (mut scores, _) = Greedy.score(&model, &mut state, &context, false);
+        while context.len() < 30 {
+            let t = Greedy.choose(&model, &scores, 0, &context);
+            context.push(t);
+            scores = Greedy.score(&model, &mut state, &[t], false).0;
+        }
+        context
+    };
+    let companion: Box<dyn Companion> = Box::new(Dflash2Companion::new(flash));
+    let mut drafter = CompanionDrafter::new(companion, &mut model).unwrap();
+    drafter.lookup = None;
+    let mut decoder = Decoder::new(drafter);
+    decoder.max_pause = 0;
+    decoder.costs = Costs::fixed(&[0.5]);
+    let mut state = model.new_state();
+    let mut context = TOKENS[..5].to_vec();
+    decoder.prefill(&model, &mut Greedy, &mut state, &context, 0);
+    let mut drafted = 0;
+    while context.len() < 30 {
+        let limit = 30 - context.len();
+        drafted += decoder
+            .step(&model, &mut Greedy, &mut state, &mut context, limit, |_| {
+                false
+            })
+            .drafted;
+    }
+    assert_eq!(context, plain);
+    assert!(drafted > 0);
 }
 
 /// Loads a real file, every tensor and key read, and runs two tokens.

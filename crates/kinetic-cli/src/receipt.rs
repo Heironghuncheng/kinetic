@@ -182,6 +182,8 @@ fn check_runtime(
         chat_template_file: None,
         lora: Vec::new(),
         lora_scaled: Vec::new(),
+        // RAD-1 is off, so no drafter takes part
+        model_draft: None,
         off: OffArg { off },
         rope: RopeArgs {
             rope_scaling: parse("rope-scaling")
