@@ -16,7 +16,7 @@ use std::cell::Cell;
 use std::time::Instant;
 
 use kinetic_gguf::GgufFile;
-use kinetic_models::cuda::{CudaModel, CudaRunner, KvTiers, Placement};
+use kinetic_models::cuda::{CudaModel, CudaRunner, KvTiers, Placement, TierStats};
 use kinetic_models::kv_blocks::{KvRounding, Rounding};
 use kinetic_models::warm::Runner;
 use kinetic_tokenizer::Tokenizer;
@@ -86,8 +86,29 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         host_memory()
     );
     let start = Instant::now();
-    for piece in ids.chunks(PIECE) {
+    let mut prompt = TierStats::default();
+    for (i, piece) in ids.chunks(PIECE).enumerate() {
+        let at = Instant::now();
         gpu.run_greedy(&mut state, piece, false)?;
+        let secs = at.elapsed().as_secs_f64();
+        let line = format!(
+            "piece {i}: to {} tokens, {secs:.1}s, {:.1} tok/s",
+            i * PIECE + piece.len(),
+            piece.len() as f64 / secs
+        );
+        match gpu.tier_stats(&mut state, true) {
+            Some(s) => {
+                println!(
+                    "{line}; {:.1}% on the device, {} copied, {:.2}s staging",
+                    100.0 * s.device_hits as f64 / s.asked.max(1) as f64,
+                    s.copied,
+                    s.staging_seconds
+                );
+                prompt.add(&s);
+                prompt.store = s.store;
+            }
+            None => println!("{line}"),
+        }
     }
     let secs = start.elapsed().as_secs_f64();
     println!(
@@ -96,7 +117,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         ids.len() as f64 / secs,
         cpu_load()
     );
-    report(&gpu, &mut state);
+    if gpu.kv_tiers().is_some() {
+        report(&prompt);
+    }
     runner.mark(&mut state);
     let reference = std::env::var_os("KINETIC_REFERENCE")
         .map(std::fs::read_to_string)
@@ -162,15 +185,14 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             "q{q} ids: {}",
             out.iter().map(u32::to_string).collect::<Vec<_>>().join(",")
         );
-        report(&gpu, &mut state);
+        if let Some(s) = gpu.tier_stats(&mut state, true) {
+            report(&s);
+        }
     }
     Ok(())
 }
 
-fn report(gpu: &CudaModel, state: &mut kinetic_models::cuda::CudaState) {
-    let Some(s) = gpu.tier_stats(state, true) else {
-        return;
-    };
+fn report(s: &TierStats) {
     let rate = |a: u64, b: u64| 100.0 * a as f64 / b.max(1) as f64;
     println!(
         "  tiers: {} blocks asked, {:.1}% on the device, {} copied; host memory {:.1}% of {} fetches, {} file reads, {} file writes; {} positions rounded; {:.2}s staging",
