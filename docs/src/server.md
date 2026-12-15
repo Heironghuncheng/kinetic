@@ -475,6 +475,28 @@ generation speed since start), `requests_processing` and
 curl -s localhost:8080/metrics | grep -v '^#'
 ```
 
+## Console
+
+Open `http://127.0.0.1:8080/console/` in a browser while a text model is
+served, or start the server with `kinetic serve <model> --open`, or pick the
+**Console** tile on the home screen, to have it open there. The page shows the model's layers and where their weights live, how
+fast it reads prompts and writes, the last requests, and a chat on the
+server's own `/v1/chat/completions`. It is built into the binary and loads
+nothing from the network. It reads three JSON endpoints, which other tools
+can read too:
+
+| Endpoint | Returns |
+|---|---|
+| `GET /console/model` | the model's name, architecture, parameters, file bytes, context and device; `layers`, each with its `kind` and tensors (`name`, `role`, `type`, `dims`, `bytes`, `place`), and for a mixture of experts `experts` with `count`, `used`, bytes and type of one expert and one `place` letter per expert; and `globals`, the embedding, head and other tensors outside the layers |
+| `GET /console/stats` | `decode_tps` and `prompt_tps` of the requests running or the one that just finished, `busy` and `slots`, `tokens_per_pass` (tokens written per decode step since start) and `reused_tokens` (prompt tokens reused from the cache since start) |
+| `GET /console/requests` | the last 200 requests finished, newest first: `time` (milliseconds since the epoch), `id`, `endpoint`, `prompt`, `cached` and `output` tokens, `tps` while writing and `ms` for prompt and output |
+
+A `place` is `gpu`, `ram` or `disk` (`g`, `r` or `d` for experts), as the
+backend put the weight. On the CPU every weight is in `ram`. Backends that do
+not say where they keep their weights answer `/console/model` with 404. With
+`--api-key` the console's paths need the key like every other route, which a
+browser does not send.
+
 ## Security
 
 The server listens on `127.0.0.1` by default and has no authentication

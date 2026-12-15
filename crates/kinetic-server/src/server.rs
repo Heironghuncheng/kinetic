@@ -16,7 +16,7 @@ use crate::engine::{Completion, Engine, Prompt, Request, RequestError};
 use crate::http::{self, Head, ReadError, Status};
 use crate::text::Split;
 use crate::Logprobs;
-use crate::{llama, logprobs, ollama, receipt};
+use crate::{console, llama, logprobs, ollama, receipt};
 
 /// Time a client has to send its whole request.
 const READ_TIMEOUT: Duration = Duration::from_secs(30);
@@ -185,6 +185,9 @@ fn route(engine: &Engine, head: &Head, body: &[u8], out: &mut impl Write) -> Res
     if let Some(answer) = llama::route(engine, head, body, out) {
         return answer;
     }
+    if let Some(answer) = console::route(engine, head, out) {
+        return answer;
+    }
     match head.path.strip_prefix("/v1").unwrap_or(&head.path) {
         "/health" => {
             expect(head, "GET")?;
@@ -318,6 +321,7 @@ fn chat(engine: &Engine, req: ChatRequest, out: &mut impl Write) -> Result<(), A
         let c = engine
             .complete_chat_with_logprobs(&prompt, &request, log.as_ref(), &mut |_, _| true)
             .map_err(invalid)?;
+        engine.finished().record("chat", &c);
         let ids = call_ids(&c);
         let mut body = api::chat_response(&meta, &c, &ids);
         if let Some(log) = &log {
@@ -358,6 +362,7 @@ fn chat(engine: &Engine, req: ChatRequest, out: &mut impl Write) -> Result<(), A
             ok
         })
         .map_err(invalid)?;
+    engine.finished().record("chat", &c);
     if !c.tool_calls.is_empty() {
         let calls = api::tool_calls(&c.tool_calls, &call_ids(&c), true);
         events.send(&api::chat_chunk(
@@ -416,6 +421,7 @@ fn completion(
         let c = engine
             .complete_with_logprobs(&prompt, &request, log.as_ref(), &mut |_, _| true)
             .map_err(invalid)?;
+        engine.finished().record("completions", &c);
         let mut body = api::completion_response(&meta, &c);
         if let Some(log) = &log {
             let tokens = log.range(0, usize::MAX);
@@ -444,6 +450,7 @@ fn completion(
             },
         )
         .map_err(invalid)?;
+    engine.finished().record("completions", &c);
     let mut last = api::completion_chunk(&meta, Some(""), Some(c.finish.as_str()));
     add_receipt(&mut last, engine, &req.common, input(), &request, &c)?;
     events.send(&last);

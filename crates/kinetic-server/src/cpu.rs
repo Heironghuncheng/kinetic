@@ -9,6 +9,7 @@ use kinetic_models::{Model, State};
 use crate::backend::{image_inputs, Backend, Job, PromptImage, Timings};
 use crate::drafter::{self, Source};
 use crate::sequence::{self, Run, Sequence, PREFILL_CHUNK, PREFILL_GRID};
+use crate::Place;
 
 /// Runs a [`Model`] on the CPU with lossless speculative decoding: greedy
 /// requests produce exactly the plain greedy tokens, and sampled ones draw
@@ -357,6 +358,10 @@ impl Backend for CpuBackend<'_> {
     ) -> Timings {
         let _seat = self.model.seat();
         sequence::generate(self, prompt, job, emit)
+    }
+
+    fn place(&self, _tensor: &str) -> Option<Place> {
+        Some(Place::Ram)
     }
 
     fn logits(&mut self, tokens: &[u32], all_rows: bool) -> Result<Vec<f32>, String> {

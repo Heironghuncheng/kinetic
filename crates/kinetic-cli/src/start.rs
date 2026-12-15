@@ -1,11 +1,14 @@
 //! `kinetic` alone in a terminal: the home screen, and what its tiles open.
 
 use std::io;
-use std::net::TcpListener;
+use std::net::{Ipv4Addr, TcpListener};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
+use std::thread::{self, JoinHandle};
 
 use crate::tui::home::{self, Tile};
 use crate::tui::{self, models, Action, Here, Model, Term};
-use crate::{console, Result};
+use crate::{browser, console, Result};
 
 pub fn run() -> Result<()> {
     println!("Welcome to Kinetic. Checking this computer...");
@@ -37,6 +40,11 @@ fn step(term: &mut Term, here: &Here, focus: &mut usize, badge: Option<&str>) ->
         Ok(model.map(|m| (action, m, "auto")))
     };
     match tile {
+        Tile::Console => direct(
+            term,
+            "Pick a model to watch in the console",
+            Action::Console,
+        ),
         Tile::Chat => direct(term, "Pick a model to chat with", Action::Chat),
         Tile::Api => direct(term, "Pick a model to serve to your apps", Action::Serve),
         Tile::Bench => direct(term, "Pick a model to measure", Action::Bench),
@@ -110,11 +118,12 @@ fn browse(term: &mut Term, here: &Here) -> io::Result<Todo> {
 /// Runs `action` on `model` in the normal terminal, then waits for a key
 /// unless it was a chat, which ends when the user leaves it.
 fn launch(action: Action, model: &Model, device: &str) {
-    let run = || -> Result<()> {
+    let mut keys = None;
+    let mut run = || -> Result<()> {
         let path = tui::fetch(model)?;
         let command = match action {
             Action::Chat => "chat",
-            Action::Serve => "serve",
+            Action::Serve | Action::Console => "serve",
             Action::Bench => "bench",
             Action::Info => "info",
         };
@@ -126,22 +135,91 @@ fn launch(action: Action, model: &Model, device: &str) {
         if device != "auto" {
             args.extend(["--device".to_owned(), device.to_owned()]);
         }
-        if action == Action::Serve {
+        if command == "serve" {
             let port = free_port();
             args.extend(["--port".to_owned(), port.to_string()]);
-            println!("\nPaste this address into OpenCode, Open WebUI or any app that takes an");
-            println!("OpenAI-compatible base URL:\n\n    http://127.0.0.1:{port}/v1\n");
-            println!(
-                "Apps made for Ollama take http://127.0.0.1:{port}. Ctrl+C stops the server.\n"
-            );
+            if action == Action::Console {
+                args.push("--open".to_owned());
+            }
+            let url = browser::console_url((Ipv4Addr::LOCALHOST, port).into());
+            let desktop = browser::desktop();
+            println!("{}", addresses(port, &url, action, desktop));
+            if desktop {
+                keys = Some(ServeKeys::start(url));
+            }
         }
         crate::launch(args)
     };
     if let Err(e) = run() {
         crate::report(&*e);
     }
-    if action != Action::Chat {
-        wait();
+    match keys {
+        Some(keys) => keys.wait(),
+        None if action != Action::Chat => wait(),
+        None => {}
+    }
+}
+
+/// What the screen of a server on `port` says while its model loads: the
+/// addresses for apps and for the console at `url`, and the keys.
+fn addresses(port: u16, url: &str, action: Action, desktop: bool) -> String {
+    let api = format!("http://127.0.0.1:{port}");
+    let apps = format!(
+        "Apps take {api}/v1 as an OpenAI-compatible base URL, or {api} if made\nfor Ollama."
+    );
+    let head = match (action, desktop) {
+        (Action::Console, true) => format!(
+            "The console opens in your browser once the model is loaded:\n\n    {url}\n\n{apps}"
+        ),
+        (Action::Console, false) => {
+            format!(
+                "Open the console in a browser once the model is loaded:\n\n    {url}\n\n{apps}"
+            )
+        }
+        _ => format!(
+            "Paste this address into OpenCode, Open WebUI or any app that takes an\n\
+             OpenAI-compatible base URL:\n\n    {api}/v1\n\n\
+             Apps made for Ollama take {api}. The console, in a browser: {url}"
+        ),
+    };
+    let keys = match desktop {
+        true => "o opens the console   Ctrl+C stops the server",
+        false => "Ctrl+C stops the server",
+    };
+    format!("\n{head}\n\n{keys}\n")
+}
+
+/// Keys read while a server runs in the terminal: `o` opens the console,
+/// Ctrl+C stops the server, and once it has stopped any key goes back.
+struct ServeKeys {
+    stopped: Arc<AtomicBool>,
+    reader: JoinHandle<()>,
+}
+
+impl ServeKeys {
+    fn start(url: String) -> Self {
+        let stopped = Arc::new(AtomicBool::new(false));
+        let done = Arc::clone(&stopped);
+        let reader = thread::spawn(move || loop {
+            match console::read_key() {
+                None => return,
+                // reading a key turns signals off, so Ctrl+C arrives here
+                Some(3) => std::process::exit(130),
+                Some(_) if done.load(Ordering::Relaxed) => return,
+                Some(b'o' | b'O') => {
+                    browser::open(&url);
+                }
+                Some(_) => {}
+            }
+        });
+        Self { stopped, reader }
+    }
+
+    /// Waits for the key that goes back to Kinetic, once the server stopped.
+    fn wait(self) {
+        self.stopped.store(true, Ordering::Relaxed);
+        println!("\nPress any key to go back to Kinetic.");
+        let _ = self.reader.join();
     }
 }
 
@@ -155,4 +233,25 @@ fn free_port() -> u16 {
 fn wait() {
     println!("\nPress any key to go back to Kinetic.");
     console::read_key();
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn every_serve_screen_shows_both_addresses() {
+        let url = "http://127.0.0.1:8081/console/";
+        for action in [Action::Serve, Action::Console] {
+            for desktop in [true, false] {
+                let text = addresses(8081, url, action, desktop);
+                assert!(text.contains(url), "{action:?} {desktop}");
+                assert!(text.contains("http://127.0.0.1:8081/v1"), "{action:?}");
+                assert!(text.contains("Ctrl+C stops"), "{action:?}");
+                assert_eq!(text.contains("o opens the console"), desktop);
+                let opens = text.contains("opens in your browser");
+                assert_eq!(opens, action == Action::Console && desktop);
+            }
+        }
+    }
 }

@@ -144,6 +144,7 @@ fn reason(status: u16) -> &'static str {
     match status {
         100 => "Continue",
         200 => "OK",
+        308 => "Permanent Redirect",
         400 => "Bad Request",
         403 => "Forbidden",
         404 => "Not Found",
@@ -180,6 +181,15 @@ pub fn write_response(
         body.len()
     )?;
     w.write_all(body)?;
+    w.flush()
+}
+
+/// Sends the client on to `location`.
+pub fn write_redirect(w: &mut impl Write, location: &str) -> io::Result<()> {
+    write!(
+        w,
+        "HTTP/1.1 308 Permanent Redirect\r\nLocation: {location}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+    )?;
     w.flush()
 }
 
