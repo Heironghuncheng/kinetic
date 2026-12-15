@@ -88,8 +88,12 @@ impl PagedKv {
         let block = ratio * kv_dim;
         let mut table = DeviceBuffer::new(ctx, positions.div_ceil(ratio).max(1))?;
         table.zero()?;
+        // blocks no token keeps are read with weight zero, which keeps them
+        // out of the sums only while they hold finite values
+        let mut cache = KvCache::with_types(ctx, shape, slots * ratio, KvType::F16, KvType::F16)?;
+        cache.zero()?;
         Ok(PagedKv {
-            cache: KvCache::with_types(ctx, shape, slots * ratio, KvType::F16, KvType::F16)?,
+            cache,
             table,
             ratio,
             slots,

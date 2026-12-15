@@ -24,6 +24,8 @@ pub struct IndexShape {
     pub dim: usize,
     pub rope_dims: usize,
     pub rope_base: f32,
+    /// Scales the rotated values, as rotary scaling may.
+    pub rope_mscale: f32,
     pub eps: f32,
     /// Positions per block.
     pub ratio: usize,
@@ -191,6 +193,9 @@ pub struct IndexIo<'a> {
     pub k: &'a DeviceBuffer<f32>,
     pub q_norm: &'a DeviceBuffer<f32>,
     pub k_norm: &'a DeviceBuffer<f32>,
+    /// Per-pair divisors of the rotation frequencies, as rotary scaling
+    /// sets them.
+    pub rope_factors: Option<&'a DeviceBuffer<f32>>,
     pub scores: &'a mut DeviceBuffer<f32>,
     pub keep: &'a mut DeviceBuffer<u32>,
 }
@@ -218,6 +223,8 @@ struct IndexArgs {
     n: u32,
     first: u32,
     ring: u32,
+    rope_factors: u64,
+    rope_mscale: f32,
 }
 
 /// Values of the scores a pass over up to [`MAX_BATCH`] tokens at a time
@@ -279,6 +286,8 @@ impl Kernels {
             n: n as u32,
             first: 0,
             ring: keys.ring as u32,
+            rope_factors: io.rope_factors.map_or(0, DeviceBuffer::device_ptr),
+            rope_mscale: shape.rope_mscale,
         };
         let config = |grid: [usize; 2], threads: u32| LaunchConfig {
             grid: [grid[0] as u32, grid[1] as u32, 1],
@@ -326,10 +335,12 @@ impl Kernels {
     /// Queues pooling every block that positions `pos..pos + len` complete,
     /// `batch` starting at `pos`, as after loading their keys; a ring must
     /// hold the blocks whole, from a `pos` at a block's start.
+    #[allow(clippy::too_many_arguments)]
     pub fn index_pool_all(
         &self,
         shape: &IndexShape,
         k_norm: &DeviceBuffer<f32>,
+        rope_factors: Option<&DeviceBuffer<f32>>,
         keys: &mut IndexKeys,
         batch: &Batch,
         len: usize,
@@ -361,6 +372,8 @@ impl Kernels {
             n: len as u32,
             first: 0,
             ring: keys.ring as u32,
+            rope_factors: rope_factors.map_or(0, DeviceBuffer::device_ptr),
+            rope_mscale: shape.rope_mscale,
         };
         let pos = batch.pos();
         let ring_fits = keys.ring == 0 || (pos.is_multiple_of(shape.ratio) && len <= keys.ring);

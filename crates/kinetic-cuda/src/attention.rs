@@ -197,15 +197,16 @@ pub struct Paged<'a> {
     /// `max_chunks + 1` values per token.
     pub chunks: &'a mut DeviceBuffer<u32>,
     pub max_chunks: usize,
-    /// The tokens of the batch that attend in this call, from a multiple
-    /// of [`PAGED_QUERIES`], so that the blocks they keep can be brought in
-    /// a few queries at a time. The call whose queries start at 0 stores
-    /// the whole batch's keys and values; each query gets the bits it gets
-    /// when the whole batch attends at once.
+    /// The tokens of the batch that attend in this call, so that the
+    /// blocks they keep can be brought in a few queries at a time. The call
+    /// whose queries start at 0 stores the whole batch's keys and values;
+    /// each query gets the bits it gets when the whole batch attends at
+    /// once, as a query's sums never mix with another's and the blocks it
+    /// does not keep weigh exactly zero.
     pub queries: Range<usize>,
 }
 
-/// The alignment of the queries of a [`Paged`] call.
+/// The queries of a [`Paged`] call that fill the large-batch kernels' tiles.
 pub const PAGED_QUERIES: usize = FLASH_QUERIES as usize;
 
 /// Most chunks a token keeping `top` blocks of `ratio` positions attends
@@ -269,6 +270,16 @@ impl Store {
         match self {
             Store::F16(v) => 2 * v.len(),
             Store::Q8_0 { quants, scales } => quants.len() + 2 * scales.len(),
+        }
+    }
+
+    fn zero(&mut self) -> Result<()> {
+        match self {
+            Store::F16(v) => v.zero(),
+            Store::Q8_0 { quants, scales } => {
+                quants.zero()?;
+                scales.zero()
+            }
         }
     }
 
@@ -384,6 +395,12 @@ impl KvCache {
         self.k.save(slots.start * self.kv_dim, &mut k)?;
         self.v.save(slots.start * self.kv_dim, &mut v)?;
         Ok((k, v))
+    }
+
+    /// Sets every key and value to zero.
+    pub(crate) fn zero(&mut self) -> Result<()> {
+        self.k.zero()?;
+        self.v.zero()
     }
 
     /// Writes keys and values from [`KvCache::save`] at slot `at` on.
@@ -611,8 +628,7 @@ impl Kernels {
         }
         io.out.check_rows(n)?;
         let part = io.paged.as_ref().map_or(0..n, |p| p.queries.clone());
-        let aligned = TILE_QUERIES == FLASH_QUERIES && part.start.is_multiple_of(PAGED_QUERIES);
-        if part.is_empty() || part.end > n || !aligned {
+        if part.is_empty() || part.end > n {
             return Err(Error::Shape(format!("queries {part:?} of {n}")));
         }
 

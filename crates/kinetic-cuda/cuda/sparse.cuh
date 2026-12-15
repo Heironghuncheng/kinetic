@@ -46,6 +46,10 @@ struct IndexArgs {
     unsigned first;
     // Positions `keys` holds as a ring, or 0 when it holds every position.
     unsigned ring;
+    // Per-pair divisors of the rotation frequencies, or null, and the
+    // factor rotated values are scaled by.
+    const float* rope_factors;
+    float rope_mscale;
 };
 
 // Where `keys` holds the key of position `pos`.
@@ -63,10 +67,13 @@ __device__ __forceinline__ float index_head(const IndexArgs& a, float v, float w
     __syncthreads();
     if (i < a.rope_dims) {
         const unsigned half = a.rope_dims / 2, j = i % half;
-        const float theta = static_cast<float>(pos) *
-                            powf(a.rope_base, -static_cast<float>(2 * j) / static_cast<float>(a.rope_dims));
+        float theta = static_cast<float>(pos) *
+                      powf(a.rope_base, -static_cast<float>(2 * j) / static_cast<float>(a.rope_dims));
+        if (a.rope_factors) theta /= a.rope_factors[j];
         float s, c;
         sincosf(theta, &s, &c);
+        s *= a.rope_mscale;
+        c *= a.rope_mscale;
         const float x0 = rotated[j], x1 = rotated[j + half];
         v = i == j ? x0 * c - x1 * s : x0 * s + x1 * c;
     }
