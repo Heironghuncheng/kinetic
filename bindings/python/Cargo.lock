@@ -411,6 +411,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "kinetic-audio"
+version = "0.1.1"
+dependencies = [
+ "kinetic-cpu",
+ "kinetic-gguf",
+ "kinetic-quant",
+ "rayon",
+]
+
+[[package]]
 name = "kinetic-cpu"
 version = "0.1.1"
 dependencies = [
@@ -433,6 +443,7 @@ name = "kinetic-gguf"
 version = "0.1.1"
 dependencies = [
  "kinetic-quant",
+ "libc",
  "memmap2",
  "windows-sys",
 ]
@@ -489,6 +500,7 @@ name = "kinetic-server"
 version = "0.1.1"
 dependencies = [
  "blake3",
+ "kinetic-audio",
  "kinetic-cuda",
  "kinetic-gguf",
  "kinetic-grammar",

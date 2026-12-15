@@ -6,6 +6,8 @@ the rules in [Versioning](https://veloresearch.github.io/kinetic/versioning.html
 
 ## [Unreleased]
 
+## [0.1.1 (15.12.2026)] - 2026-12-15
+
 ### Speed
 
 - RAD-1 drafts with DFlash2 block drafters, such as RadixArk's
