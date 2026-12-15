@@ -1130,6 +1130,7 @@ fn with_engine(
     };
     let draft_file = match runtime.is_off(Tech::Rad1) {
         true => None,
+        false if runtime.model_draft.is_none() && runtime.device != Device::Cpu => None,
         false => find_companion(path, file.source().header(), runtime.model_draft.as_deref())?
             .map(|p| GgufFile::open(&p).map_err(|e| format!("{}: {e}", p.display())))
             .transpose()?,

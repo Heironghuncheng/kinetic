@@ -187,7 +187,7 @@ seeded answer is the same for the same seed.
 | `--chat-template-file <FILE>` | Jinja chat template to use instead of the model's own |
 | `--lora <FILE>[,<FILE>...]` | LoRA adapters in llama.cpp's GGUF format, merged into the weights at load |
 | `--lora-scaled <FILE>:<SCALE>[,...]` | the same with scales; `--lora-scaled FILE SCALE`, as older llama.cpp builds took it, works too |
-| `--model-draft <FILE>`, `-md` | a drafter published for the model, such as a DFlash2 GGUF, that RAD-1 drafts with beside its own sources [default: a file beside the model whose name contains `dflash2`] |
+| `--model-draft <FILE>`, `-md` | a drafter published for the model, such as a DFlash2 GGUF, that RAD-1 drafts with beside its own sources [default: none on a GPU, where it takes memory from the expert cache; with `--device cpu`, a file beside the model whose name contains `dflash2`] |
 
 Without `-c` and `--gpu-layers`, a context whose cache would not fit next to
 the model on the CUDA GPU shrinks to the largest that does, a multiple of 1024

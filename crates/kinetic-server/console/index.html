@@ -364,13 +364,18 @@ async function start() {
 
 async function tick() {
   const now = Date.now();
-  try {
-    if (state.demo) throw 0;
-    state.stats = await getJson("/console/stats");
-    state.requests = await getJson("/console/requests");
-  } catch {
+  let gone = false;
+  if (state.demo) {
     state.stats = sampleStats(now);
     state.requests = sampleRequests(now);
+  } else {
+    try {
+      state.stats = await getJson("/console/stats");
+      state.requests = await getJson("/console/requests");
+    } catch {
+      gone = true;
+      state.stats = { decode_tps: 0, prompt_tps: 0, busy: 0 };
+    }
   }
   const s = state.stats;
   push(state.decode, s.decode_tps); push(state.prompt, s.prompt_tps);
@@ -384,7 +389,8 @@ async function tick() {
     $("d-stepcap").textContent = `One token, ${all.toFixed(0)} ms: ` + [...step].sort((a, b) => b.ms - a.ms).slice(0, 2).map(p => `${p.ms.toFixed(0)} ${p.name}`).join(", ");
   } else $("d-stepcap").textContent = "";
   $("dot").classList.toggle("idle", !s.busy);
-  $("m-state").textContent = s.busy ? "answering" : "ready";
+  $("m-state").textContent = gone ? "stopped" : s.busy ? "answering" : "ready";
+  if (gone) { $("d-stepcap").textContent = "The server is not answering."; $("d-step").hidden = true; $("d-tps").textContent = "–"; $("p-tps").textContent = "–"; }
   $("w-hit").textContent = s.hit_rate == null ? "–" : Math.round(s.hit_rate * 100) + "%";
   $("w-hitbar").style.width = (s.hit_rate || 0) * 100 + "%";
   $("w-pass").textContent = s.tokens_per_pass == null ? "–" : s.tokens_per_pass.toFixed(1);

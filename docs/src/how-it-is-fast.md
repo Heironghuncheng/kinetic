@@ -64,9 +64,10 @@ propose the next draft:
   `Qwen4-35B-A3B-Dflash2` for Qwen4-35B-A3B: five layers wrapped in short
   convolutions along the block, the model's own output head for each row's
   best candidates, and a small selector that picks a path through them. On
-  a CUDA GPU it runs beside the model on the same device. A drafter file
-  whose name contains `dflash2` beside the model is found by itself;
-  `--model-draft <FILE>` names one. `scripts/dflash2_to_gguf.py` converts
+  a CUDA GPU it runs beside the model on the same device, where its weights
+  take memory the expert cache would otherwise use, so on a GPU it runs only
+  when `--model-draft <FILE>` names it; with `--device cpu` a drafter file
+  whose name contains `dflash2` beside the model is found by itself. `scripts/dflash2_to_gguf.py` converts
   the published safetensors to one GGUF file, and
   `kinetic quantize <file> <out> Q8_0` makes the Q8_0 copy to use: half
   the size, and the same drafts on a GPU, which runs BF16 weights as Q8_0.

@@ -14,8 +14,9 @@ the rules in [Versioning](https://veloresearch.github.io/kinetic/versioning.html
   `Qwen4-35B-A3B-Dflash2` for Qwen4-35B-A3B (method and reference
   implementation from the DFlash2 report, SGLang and SpecForge), on the CPU
   and beside the model on a CUDA GPU. Every draft is still verified, so the
-  output is the same as without it. A drafter beside the model is found by
-  itself, or named with `--model-draft` (`-md`).
+  output is the same as without it. On a GPU it runs when `--model-draft`
+  (`-md`) names it, since it takes memory from the expert cache; with
+  `--device cpu` a drafter beside the model is found by itself.
   `scripts/dflash2_to_gguf.py` converts the published checkpoint to GGUF;
   its Q8_0 copy from `kinetic quantize` is half the size and drafts the
   same on a GPU. Drafting pays where the drafter's long guesses come true,

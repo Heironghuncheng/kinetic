@@ -5,12 +5,17 @@ use crate::blocks::Mixer;
 use crate::loader::block_of;
 
 impl CudaModel<'_> {
-    /// Whether the weight called `tensor` lives on a device. Routed experts
-    /// count as there only when every one of them always is; see
-    /// [`CudaModel::experts_on_device`] for where they are now.
+    /// Whether the weight called `tensor` lives on a device. A table of
+    /// per-layer inputs stays on the host, which copies only the rows a pass
+    /// reads. Routed experts count as there only when every one of them
+    /// always is; see [`CudaModel::experts_on_device`] for where they are now.
     pub fn on_device(&self, tensor: &str) -> bool {
         let Some(block) = block_of(tensor) else {
-            return tensor != "token_embd.weight" || matches!(self.embd, Embeddings::Device(_));
+            return match tensor {
+                "token_embd.weight" => matches!(self.embd, Embeddings::Device(_)),
+                "per_layer_token_embd.weight" => false,
+                _ => true,
+            };
         };
         let Some(first) = self.blocks().position(|b| b == block) else {
             return self.mtp.is_some();
