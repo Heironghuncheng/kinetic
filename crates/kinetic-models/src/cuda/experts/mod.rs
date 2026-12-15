@@ -22,6 +22,7 @@ mod exact;
 mod form;
 #[cfg(target_arch = "x86_64")]
 mod grouped;
+mod lend;
 mod offload;
 mod place;
 mod ring;
@@ -45,7 +46,7 @@ use crate::blocks::{Gating, Glu, Job, Moe, Pick};
 use crate::offload::{cache, plan, stats};
 use crate::LoadError;
 
-pub(super) use offload::Offload;
+pub(super) use offload::{Next, Offload};
 pub(super) use plan::device_reserve;
 pub use plan::Plan;
 pub use plan::PoolPlan;
@@ -178,7 +179,11 @@ impl CudaExperts {
         // [`CudaExperts::finish`] records next.
         unsafe {
             k.to_host(&mut work.down, 0, &work.gates, 0..n * g, stream)?;
-            k.to_host(&mut work.down, n * g, h, 0..n * d, stream)
+            // no expert runs on the host while whole layers are lent
+            match off.lent.is_some() {
+                true => Ok(()),
+                false => k.to_host(&mut work.down, n * g, h, 0..n * d, stream),
+            }
         }
     }
 
@@ -214,7 +219,11 @@ impl CudaExperts {
         off.wait(&work.ready)?;
         off.stats.wait_seconds += waiting.elapsed().as_secs_f64();
         let down = work.down.as_slice();
-        let (gates, h) = (down[..n * g].to_vec(), down[n * g..n * g + n * d].to_vec());
+        let gates = down[..n * g].to_vec();
+        let h = match off.lent.is_some() {
+            true => Vec::new(),
+            false => down[n * g..n * g + n * d].to_vec(),
+        };
 
         let picks: Vec<Pick> = gates
             .chunks_exact(g)
@@ -224,12 +233,16 @@ impl CudaExperts {
                 ..p
             })
             .collect();
-        let place = off.route(l, &picks, streams, gpu)?;
+        let place = match off.lent.is_some() {
+            true => off.route_lent(l, &picks),
+            false => off.route(l, &picks, streams, gpu)?,
+        };
         let base = if streams { off.ring.base() } else { 0 };
         let assigned = work.assign(&picks, &place, size, base, stream)?;
         let most = n.min(size);
         // Cached groups come first, then transit groups.
-        let cached = (off.arena(l), assigned.cached.clone());
+        let arena = off.lent_arena(l).unwrap_or_else(|| off.arena(l));
+        let cached = (arena, assigned.cached.clone());
         if streams {
             self.queue_device(l, gpu, work, off, most, &[cached])?;
             for (round, span) in &assigned.rounds {
@@ -244,12 +257,18 @@ impl CudaExperts {
             let parts = [cached, (off.transit_arena(), transit)];
             self.queue_device(l, gpu, work, off, most, &parts)?;
         }
-        if self.predicts {
-            let counts = predict(&gates, &gating, n_exp, picks_per, g);
-            match streams {
-                true => off.copy_ahead(l + 1, &counts, gpu)?,
-                false => off.admit_predicted(l + 1, &used(&counts)),
+        match off.next {
+            _ if off.lent.is_some() => {}
+            Next::Layer if self.predicts => {
+                let counts = predict(&gates, &gating, n_exp, picks_per, g);
+                match streams {
+                    true => off.copy_ahead(l + 1, &counts, gpu)?,
+                    false => off.admit_predicted(l + 1, &used(&counts)),
+                }
             }
+            // the next batch picks much as this one did
+            Next::Batch if streams => off.copy_ahead(l, &tokens_of(&picks, n_exp), gpu)?,
+            _ => {}
         }
         let outputs = off.run_jobs(l, &h, &assigned.host);
         if !assigned.host.is_empty() {
@@ -577,6 +596,15 @@ fn predict(gates: &[f32], gating: &Gating, n_exp: usize, k: usize, g: usize) -> 
         for p in gating.pick(&mut row[n_exp..2 * n_exp].to_vec(), k) {
             counts[p.expert as usize] += 1;
         }
+    }
+    counts
+}
+
+/// How many of `picks` go to each of `n_exp` experts.
+fn tokens_of(picks: &[Pick], n_exp: usize) -> Vec<usize> {
+    let mut counts = vec![0; n_exp];
+    for p in picks {
+        counts[p.expert as usize] += 1;
     }
     counts
 }
