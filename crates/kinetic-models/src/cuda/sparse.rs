@@ -4,6 +4,7 @@ use kinetic_cuda::{
 
 use super::attention::CudaAttention;
 use super::scratch::Scratch;
+use super::tensor::Part;
 use super::{cuda_error, Gpu};
 use crate::blocks::{RopeLayout, SparseAttention};
 use crate::LoadError;
@@ -67,7 +68,7 @@ impl CudaSparse {
         }
         let vector = |v: &[f32]| gpu.vector(v).map_err(cuda_error);
         Ok(CudaSparse {
-            attention: CudaAttention::upload(gpu, &s.attention)?,
+            attention: CudaAttention::upload(gpu, &s.attention, Part::WHOLE)?,
             q: gpu.exact_matrix(&s.q).map_err(cuda_error)?,
             k: gpu.exact_matrix(&s.k).map_err(cuda_error)?,
             q_norm: vector(&s.q_norm)?,
