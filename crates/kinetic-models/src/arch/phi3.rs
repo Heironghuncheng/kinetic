@@ -2,8 +2,6 @@
 //! feed-forward. The GGUF packs query, key and value in `attn_qkv`;
 //! `ffn_up` holds the gate first and the up projection second.
 
-use kinetic_quant::Matrix;
-
 use super::{Basics, Family, Stack};
 use crate::blocks::{Activation, Attention, Gate, Mixer, Rope, RopeLayout, SharedKv, SwiGlu};
 use crate::loader::Loader;
@@ -87,13 +85,13 @@ fn build<'a>(l: &Loader<'a>, b: &Basics) -> Result<Stack<'a>, LoadError> {
     let layers = (0..n_layer)
         .map(|i| {
             let t = |s: &str| format!("blk.{i}.{s}.weight");
-            let qkv = l.matrix(&t("attn_qkv"), d, d + 2 * kv_dim)?;
-            let gate_up = l.matrix(&t("ffn_up"), d, 2 * n_ff)?;
+            let [q, k, v] = l.split_rows(&t("attn_qkv"), d, [d, kv_dim, kv_dim])?;
+            let [gate, up] = l.split_rows(&t("ffn_up"), d, [n_ff; 2])?;
             let attention = Attention {
                 folding: None,
-                q: rows(qkv, 0, d),
-                k: rows(qkv, d, kv_dim),
-                v: rows(qkv, d + kv_dim, kv_dim),
+                q,
+                k,
+                v,
                 o: l.matrix(&t("attn_output"), d, d)?,
                 gate: Gate::None,
                 q_bias: None,
@@ -124,8 +122,8 @@ fn build<'a>(l: &Loader<'a>, b: &Basics) -> Result<Stack<'a>, LoadError> {
                 mixer_out_norm: None,
                 ffn_norm: Some(l.vector(&t("ffn_norm"), d)?),
                 ffn: Some(SwiGlu {
-                    gate: rows(gate_up, 0, n_ff),
-                    up: rows(gate_up, n_ff, n_ff),
+                    gate,
+                    up,
                     down: l.matrix(&t("ffn_down"), n_ff, d)?,
                     activation: Activation::Silu,
                     folding: None,
@@ -138,15 +136,4 @@ fn build<'a>(l: &Loader<'a>, b: &Basics) -> Result<Stack<'a>, LoadError> {
         })
         .collect::<Result<Vec<_>, _>>()?;
     Ok(layers.into())
-}
-
-/// Borrows whole output rows of a checked matrix without unpacking them.
-fn rows(w: Matrix<'_>, start: usize, count: usize) -> Matrix<'_> {
-    let stride = w.row_bytes();
-    Matrix::new(
-        w.ty,
-        &w.data[start * stride..(start + count) * stride],
-        count,
-        w.cols,
-    )
 }

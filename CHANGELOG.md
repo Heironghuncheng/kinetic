@@ -40,6 +40,10 @@ the rules in [Versioning](https://veloresearch.github.io/kinetic/versioning.html
   tokens. A state too big for the disk is no longer written, which deleted
   every older file as the cache directory was trimmed
   ([#49](https://github.com/Veloresearch/kinetic/pull/49), @brianporeilly).
+- Qwen3.5 GGUF files that join the delta-rule input projections in
+  `attn_qkv_gate` and `ssm_beta_alpha`, as newer llama.cpp conversions
+  write them, now load instead of failing on a missing `attn_qkv`
+  ([#54](https://github.com/Veloresearch/kinetic/issues/54)).
 
 ## [0.1.1] - 2026-11-27
 
