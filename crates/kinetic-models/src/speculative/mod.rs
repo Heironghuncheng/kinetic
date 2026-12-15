@@ -34,6 +34,7 @@ use std::time::Instant;
 
 mod companion;
 mod cost;
+mod dflash2;
 mod draft;
 mod dry;
 mod dspark;
@@ -53,6 +54,7 @@ mod tests;
 
 pub use companion::{find_companion, load_companion, Companion, CompanionDrafter};
 pub use cost::Costs;
+pub use dflash2::Dflash2Companion;
 pub use draft::Draft;
 pub use dry::dry_breakers;
 pub use dspark::DsparkCompanion;

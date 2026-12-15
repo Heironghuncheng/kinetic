@@ -263,6 +263,23 @@ impl Model<'_> {
         self.taps = visits;
     }
 
+    /// The layer visit whose input is the output of layer `layer`, counted
+    /// over the layers with blocks of their own and not those that only add
+    /// an input to the residual. `None` for the last layer and past it, and
+    /// for models whose layers do not run once each in order.
+    pub fn visit_after(&self, layer: usize) -> Option<usize> {
+        if self.network.is_some() {
+            return None;
+        }
+        let (at, _) = self
+            .layers
+            .iter()
+            .enumerate()
+            .filter(|(_, l)| !matches!(l.mixer, Mixer::Ngram(_)))
+            .nth(layer)?;
+        Some(at + 1).filter(|&v| v < self.layers.len())
+    }
+
     /// Reads the routed experts of a mixture-of-experts model into memory,
     /// which later tokens would otherwise fault in page by page, when the
     /// system has room for them and 3 GiB more. Best done after anything
@@ -556,7 +573,7 @@ impl Model<'_> {
         let mut wide = Vec::new();
         if let Some(streams) = &self.streams {
             assert!(grid.is_none(), "this model takes no images");
-            let mut take = |i: usize, mean: &[f32]| tap(&self.taps, i, mean, &mut tapped);
+            let mut take = |i: usize, input: &[f32]| tap(&self.taps, i, input, &mut tapped);
             let taps =
                 (!self.taps.is_empty()).then_some(&mut take as &mut dyn FnMut(usize, &[f32]));
             wide = streams.forward(
@@ -741,7 +758,7 @@ impl Model<'_> {
     }
 
     /// The embeddings of `tokens` as the first layer reads them.
-    pub(crate) fn first_layer_input(&self, tokens: &[u32]) -> Vec<f32> {
+    pub fn first_layer_input(&self, tokens: &[u32]) -> Vec<f32> {
         let mut x = self.embed(tokens);
         if let Some(network) = &self.network {
             network.norm_embeddings(&mut x);

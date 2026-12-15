@@ -2,9 +2,10 @@ use std::path::{Path, PathBuf};
 
 use kinetic_gguf::{Gguf, GgufFile, TensorSource};
 
+use super::dflash2::Dflash2Companion;
 use super::dspark::DsparkCompanion;
 use super::{Draft, Drafter, Lookup};
-use crate::{Dspark, LoadError, Model};
+use crate::{Dflash2, Dspark, LoadError, Model};
 
 /// A drafter that belongs to a target model: it reads hidden states the
 /// target returns for every kept token and drafts the tokens after an
@@ -12,8 +13,17 @@ use crate::{Dspark, LoadError, Model};
 pub trait Companion {
     /// The target's layer visits whose input hidden states it reads, in the
     /// order it reads them; the number of the target's layers stands for
-    /// its normalized final hidden state.
+    /// its normalized final hidden state. With
+    /// [`Companion::reads_layer_outputs`], the target's layers after which
+    /// it reads them instead.
     fn target_layers(&self) -> &[usize];
+
+    /// Whether [`Companion::target_layers`] are layers whose outputs it
+    /// reads, counted over the layers with blocks of their own, rather
+    /// than layer visits whose inputs it reads.
+    fn reads_layer_outputs(&self) -> bool {
+        false
+    }
 
     /// The width of the target's hidden states.
     fn n_embd(&self) -> usize;
@@ -32,14 +42,14 @@ pub trait Companion {
     fn commit(&mut self, features: &[f32]);
 
     /// Up to `n` tokens after `anchor`, at the position after those
-    /// committed, each with its chance given the ones before. `embedding` is
-    /// the anchor's embedding as the target's first layer reads it, and
-    /// `head` the target's logits for a hidden state.
+    /// committed, each with its chance given the ones before. `embed` gives
+    /// a token's embedding as the target's first layer reads it, and `head`
+    /// the target's logits for rows of hidden states.
     fn draft(
-        &self,
+        &mut self,
         anchor: u32,
-        embedding: &[f32],
         n: usize,
+        embed: &dyn Fn(u32) -> Vec<f32>,
         head: &dyn Fn(&[f32]) -> Vec<f32>,
     ) -> Vec<(u32, f32)>;
 
@@ -62,13 +72,21 @@ impl<'a> CompanionDrafter<'a> {
     /// Makes `model` return the hidden states `companion` reads with every
     /// run; fails when the companion was not made for the model.
     pub fn new(companion: Box<dyn Companion + 'a>, model: &mut Model) -> Result<Self, LoadError> {
-        let layers = companion.target_layers();
+        let unfit = || LoadError("the drafter was not made for this model".into());
         let final_state = model.n_layers();
+        let layers: Vec<usize> = match companion.reads_layer_outputs() {
+            true => companion
+                .target_layers()
+                .iter()
+                .map(|&l| model.visit_after(l).ok_or_else(unfit))
+                .collect::<Result<_, _>>()?,
+            false => companion.target_layers().to_vec(),
+        };
         if companion.n_embd() != model.n_embd()
             || companion.vocab() != model.n_vocab()
             || layers.iter().any(|&l| l > final_state)
         {
-            return Err(LoadError("the drafter was not made for this model".into()));
+            return Err(unfit());
         }
         let inner: Vec<usize> = layers
             .iter()
@@ -91,13 +109,12 @@ impl<'a> CompanionDrafter<'a> {
 
     /// The companion's tokens after the last of `context` and their
     /// chances, when every token before it is committed.
-    fn draft(&self, model: &Model, context: &[u32], limit: usize) -> Vec<(u32, f32)> {
-        let c = &self.companion;
+    fn draft(&mut self, model: &Model, context: &[u32], limit: usize) -> Vec<(u32, f32)> {
+        let c = &mut self.companion;
         match context.last() {
             Some(&anchor) if c.committed() > 0 && c.committed() + 1 == context.len() => {
-                let embedding = model.first_layer_input(&[anchor]);
                 let n = limit.min(c.max_draft());
-                c.draft(anchor, &embedding, n, &|h| {
+                c.draft(anchor, n, &|t| model.first_layer_input(&[t]), &|h| {
                     model.draft_logits(h, model.n_vocab())
                 })
             }
@@ -160,26 +177,34 @@ impl<'m> Drafter<Model<'m>> for CompanionDrafter<'_> {
 
 type LoadCompanion = for<'a> fn(&'a dyn TensorSource) -> Result<Box<dyn Companion + 'a>, LoadError>;
 
-/// Drafters published beside their targets: the target architectures, the
-/// start and end of the drafter's file name in the target's folder, the
-/// drafter's architecture and how to load it.
+/// Drafters published beside their targets: the target architectures, how
+/// the drafter's file name in the target's folder looks, the drafter's
+/// architecture, the keys its header must share with the target's, each
+/// under its own architecture, and how to load it.
 struct Pairing {
     targets: &'static [&'static str],
-    name: (&'static str, &'static str),
+    name: fn(&str) -> bool,
     arch: &'static str,
+    matching: &'static [&'static str],
     load: LoadCompanion,
 }
 
-const PAIRINGS: &[Pairing] = &[Pairing {
-    targets: &["inkling2", "inkling2_loop"],
-    name: ("dspark-", ".gguf"),
-    arch: "dflash",
-    load: |file| Ok(Box::new(DsparkCompanion::new(Dspark::load(file)?))),
-}];
-
-/// Keys a drafter's header must share with its target's, each under its
-/// own architecture.
-const MATCHING: &[&str] = &["embedding_length", "vocab_size_unpadded"];
+const PAIRINGS: &[Pairing] = &[
+    Pairing {
+        targets: &["inkling2", "inkling2_loop"],
+        name: |n| n.starts_with("dspark-") && n.ends_with(".gguf"),
+        arch: "dflash",
+        matching: &["embedding_length", "vocab_size_unpadded"],
+        load: |file| Ok(Box::new(DsparkCompanion::new(Dspark::load(file)?))),
+    },
+    Pairing {
+        targets: &["qwen4exp"],
+        name: |n| n.to_ascii_lowercase().contains("dflash2") && n.ends_with(".gguf"),
+        arch: "dflash2",
+        matching: &["embedding_length"],
+        load: |file| Ok(Box::new(Dflash2Companion::new(Dflash2::load(file)?))),
+    },
+];
 
 /// The companion drafter of the model file at `target`, whose header is
 /// `header`: `explicit` when given, otherwise the first file beside it
@@ -201,13 +226,12 @@ pub fn find_companion(
             let Ok(entries) = std::fs::read_dir(folder) else {
                 return Ok(None);
             };
-            let (start, end) = pairing.name;
             let mut found: Vec<PathBuf> = entries
                 .filter_map(|e| e.ok().map(|e| e.path()))
                 .filter(|p| {
                     p.file_name()
                         .and_then(|n| n.to_str())
-                        .is_some_and(|n| n.starts_with(start) && n.ends_with(end))
+                        .is_some_and(pairing.name)
                 })
                 .collect();
             found.sort();
@@ -221,15 +245,21 @@ pub fn find_companion(
         GgufFile::open(&path).map_err(|e| LoadError(format!("drafter {}: {e}", path.display())))?;
     let drafter = file.header();
     let drafter_arch = drafter.architecture().unwrap_or_default();
-    let paired = PAIRINGS
+    let Some(pairing) = PAIRINGS
         .iter()
-        .any(|p| p.targets.contains(&arch) && p.arch == drafter_arch);
-    let fits = MATCHING.iter().all(|k| {
+        .find(|p| p.targets.contains(&arch) && p.arch == drafter_arch)
+    else {
+        return Err(LoadError(format!(
+            "{} is not a drafter for this {arch} model",
+            path.display()
+        )));
+    };
+    let fits = pairing.matching.iter().all(|k| {
         let value = |h: &Gguf, a: &str| h.get(&format!("{a}.{k}")).and_then(|v| v.as_u64());
         value(drafter, drafter_arch).is_some()
             && value(drafter, drafter_arch) == value(header, arch)
     });
-    if !paired || !fits {
+    if !fits {
         return Err(LoadError(format!(
             "{} is not a drafter for this {arch} model",
             path.display()
