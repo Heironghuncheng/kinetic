@@ -16,7 +16,7 @@ kinetic <COMMAND> [OPTIONS] [MODEL] ...
 | [`doctor`](#doctor) | checks the CPU, memory, GPUs, drivers and disk, and says what to fix |
 | [`fit`](#fit) | shows where each model would run and roughly how fast |
 | [`verify`](#verify) | checks every hash of a `.ktc` file and reports its signature |
-| [`verify-receipt`](#verify-receipt) | reruns the request a receipt records and checks every output token |
+| [`verify-receipt`](#verify-receipt) | checks every output token a receipt records, in one pass |
 | [`quantize`](#quantize) | writes a GGUF model in another type, as `llama-quantize` does |
 | [`perplexity`](#perplexity) | measures perplexity and KL divergence over a text file, as `llama-perplexity` does |
 | [`update`](#update) | installs the newest release in place of this one |
@@ -405,22 +405,41 @@ whether it is signed. Exits with 1 when any hash does not match.
 ```sh
 kinetic verify-receipt answer.json
 kinetic verify-receipt answer.json --model other/path/model.gguf --device cpu
+kinetic verify-receipt answer.json --rerun
+kinetic verify-receipt answer.json --any-device --tolerance 0.05
 ```
 
 Checks a [receipt](receipts.md): the token hashes and, if it is signed, the
 signature; then the model file's BLAKE3 (from a cache, so a large file is
-hashed once); then reruns the recorded prompt tokens with the recorded
-settings, alone, with drafting, the prompt cache, Zero Wait and Convoy off.
+hashed once); then the output, alone, with the prompt cache, Zero Wait and
+Convoy off. The recorded prompt runs as a request's does and the recorded
+output goes in as drafts, as many tokens a pass as RAD-1 verifies, with the
+receipt's sampler replayed over each row; this gives the same verdict as a
+rerun in a fraction of the time ([In one pass](receipts.md#in-one-pass)).
 It prints `identical` or the first output token that differs, with the
-reason when the build, the device class or a load setting differs. The
-rerun goes to the receipt's device unless `--device` says otherwise; `-t`
-sets the CPU threads. Exits with 1 when anything does not match.
+reason when the build, the device class or a load setting differs.
+
+On another device class, where bits differ, each token is judged by margin
+instead and the check prints `consistent` with any near ties, or
+`inconsistent` at the first token past the tolerance
+([Across devices](receipts.md#across-devices)).
+
+| Option | Does |
+|---|---|
+| `-m`, `--model <MODEL>` | the model file, when it is not at the receipt's path |
+| `--device <DEVICE>` | where to check; the receipt's device by default |
+| `-t`, `--threads <N>` | CPU threads |
+| `--rerun` | rerun the request token by token with drafting off instead |
+| `--any-device` | judge by margin even on the receipt's device class |
+| `--tolerance <NATS>` | how far apart each logit may be across devices; 0.5 by default |
+
+Exits with 1 when anything does not match.
 
 ```text
 receipt:   LFM3-1.7B-Q4_K_M.gguf, 15 prompt and 18 output tokens, seed 42, made on cpu-x86_64-avx2 by Kinetic 0.1.0 (build 378534cb64f30a15)
 signature: valid, public key 8e79e51c11472a6cffd70635753a7cce14c4335e1f18435459c3ebb35b3f720b
 model:     LFM3-1.7B-Q4_K_M.gguf matches (BLAKE3 f4240740be2392a2)
-rerun:     identical, 18 of 18 output tokens on cpu-x86_64-avx2 (BLAKE3 7bd0632303b6fcbd)
+one pass:  identical, 18 of 18 output tokens on cpu-x86_64-avx2 (BLAKE3 7bd0632303b6fcbd)
 ```
 
 ## quantize

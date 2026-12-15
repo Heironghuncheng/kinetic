@@ -7,6 +7,10 @@ use super::dry::{self, Breakers};
 use super::filters::{self, Mirostat};
 use super::{argmax, Logprobs};
 
+mod margin;
+
+pub use margin::{Judgement, FARTHEST};
+
 /// How the next token is chosen.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Sampling {
@@ -191,82 +195,112 @@ impl Sampler {
     }
 
     fn choose(&mut self, raw: &[f32], history: &[u32]) -> u32 {
-        let p = &self.params;
-        let logits = if p.modifies_logits() {
+        let modifies = self.params.modifies_logits();
+        if modifies {
             let m = &mut self.modified;
-            m.clear();
-            m.extend_from_slice(raw);
-            for &(id, bias) in &p.logit_bias {
-                if let Some(l) = m.get_mut(id as usize) {
-                    *l += bias;
-                }
-            }
-            if p.mirostat == 0 {
-                if p.has_penalties() {
-                    let recent = &history[history.len().saturating_sub(p.repeat_last_n)..];
-                    penalize(m, recent, p);
-                }
-                dry::penalize(m, history, p, &self.breakers);
-            }
-            &self.modified[..]
-        } else {
-            raw
+            modify(&self.params, &self.breakers, m, raw, history);
+        }
+        let logits = if modifies { &self.modified[..] } else { raw };
+        let pick = Pick {
+            params: &self.params,
+            candidates: &mut self.candidates,
         };
+        pick.run(logits, &mut self.rng, &mut self.mirostat)
+    }
+}
+
+/// Sets `m` to `raw` with logit bias, penalties and DRY applied.
+fn modify(p: &Sampling, breakers: &Breakers, m: &mut Vec<f32>, raw: &[f32], history: &[u32]) {
+    m.clear();
+    m.extend_from_slice(raw);
+    for &(id, bias) in &p.logit_bias {
+        if let Some(l) = m.get_mut(id as usize) {
+            *l += bias;
+        }
+    }
+    if p.mirostat == 0 {
+        if p.has_penalties() {
+            let recent = &history[history.len().saturating_sub(p.repeat_last_n)..];
+            penalize(m, recent, p);
+        }
+        dry::penalize(m, history, p, breakers);
+    }
+}
+
+/// The choice from logits that biases and penalties have been applied to.
+struct Pick<'p> {
+    params: &'p Sampling,
+    candidates: &'p mut Vec<(u32, f32)>,
+}
+
+impl Pick<'_> {
+    fn run(self, logits: &[f32], rng: &mut SplitMix64, mirostat: &mut Mirostat) -> u32 {
+        let p = self.params;
         if p.temperature <= 0.0 {
             return argmax(logits);
         }
-
-        let c = &mut self.candidates;
-        c.clear();
-        c.extend(
-            (0u32..)
-                .zip(logits.iter().copied())
-                .filter(|x| x.1 > f32::NEG_INFINITY),
-        );
-        if c.is_empty() {
+        let c = self.candidates;
+        if !gather(c, logits) {
             return argmax(logits);
         }
         if p.mirostat != 0 {
-            let r = self.rng.next_f32();
-            return self.mirostat.choose(c, p.temperature, logits.len(), r);
+            let r = rng.next_f32();
+            return mirostat.choose(c, p.temperature, logits.len(), r);
         }
-        if p.top_n_sigma > 0.0 {
-            filters::top_n_sigma(c, p.top_n_sigma);
-        }
-        if p.top_k > 0 && p.top_k < c.len() {
-            c.select_nth_unstable_by(p.top_k - 1, by_logit);
-            c.truncate(p.top_k);
-        }
-        c.sort_unstable_by(by_logit);
-
-        softmax(c, 1.0);
-        if p.typical_p < 1.0 {
-            filters::typical(c, p.typical_p);
-        }
-        if p.top_p < 1.0 {
-            let mut sum = 0.0;
-            let keep = c
-                .iter()
-                .position(|&(_, prob)| {
-                    sum += prob;
-                    sum >= p.top_p
-                })
-                .map_or(c.len(), |i| i + 1);
-            c.truncate(keep);
-        }
-        if p.min_p > 0.0 {
-            let floor = c[0].1 * p.min_p;
-            let keep = c.iter().take_while(|&&(_, prob)| prob >= floor).count();
-            c.truncate(keep.max(1));
-        }
-        let rng = &mut self.rng;
+        truncate(c, p);
         filters::xtc(c, p.xtc_probability, p.xtc_threshold, || rng.next_f32());
 
         for (id, prob) in c.iter_mut() {
             *prob = logits[*id as usize];
         }
         softmax(c, p.temperature);
-        c[draw(c, self.rng.next_f32())].0
+        c[draw(c, rng.next_f32())].0
+    }
+}
+
+/// Sets `c` to every token of `logits` above negative infinity; false when
+/// there is none.
+fn gather(c: &mut Vec<(u32, f32)>, logits: &[f32]) -> bool {
+    c.clear();
+    c.extend(
+        (0u32..)
+            .zip(logits.iter().copied())
+            .filter(|x| x.1 > f32::NEG_INFINITY),
+    );
+    !c.is_empty()
+}
+
+/// Cuts candidates `c` with top-n-sigma, top-k, typical, top-p and min-p,
+/// leaving them highest first with their probabilities.
+fn truncate(c: &mut Vec<(u32, f32)>, p: &Sampling) {
+    if p.top_n_sigma > 0.0 {
+        filters::top_n_sigma(c, p.top_n_sigma);
+    }
+    if p.top_k > 0 && p.top_k < c.len() {
+        c.select_nth_unstable_by(p.top_k - 1, by_logit);
+        c.truncate(p.top_k);
+    }
+    c.sort_unstable_by(by_logit);
+
+    softmax(c, 1.0);
+    if p.typical_p < 1.0 {
+        filters::typical(c, p.typical_p);
+    }
+    if p.top_p < 1.0 {
+        let mut sum = 0.0;
+        let keep = c
+            .iter()
+            .position(|&(_, prob)| {
+                sum += prob;
+                sum >= p.top_p
+            })
+            .map_or(c.len(), |i| i + 1);
+        c.truncate(keep);
+    }
+    if p.min_p > 0.0 {
+        let floor = c[0].1 * p.min_p;
+        let keep = c.iter().take_while(|&&(_, prob)| prob >= floor).count();
+        c.truncate(keep.max(1));
     }
 }
 
@@ -323,6 +357,7 @@ pub(super) fn softmax(c: &mut [(u32, f32)], temperature: f32) {
 }
 
 /// A small, fast generator; sampling needs no cryptographic strength.
+#[derive(Clone)]
 struct SplitMix64(u64);
 
 impl SplitMix64 {

@@ -6,7 +6,7 @@ use kinetic_grammar::{Grammar, Vocabulary};
 use kinetic_models::Input;
 use kinetic_vision::Embeddings;
 
-use crate::{Logprobs, Sampling};
+use crate::{Follow, Logprobs, Sampling};
 
 /// One generation request, in tokens.
 pub struct Job<'j> {
@@ -21,6 +21,8 @@ pub struct Job<'j> {
     pub images: &'j [PromptImage],
     /// Records the log-probability of every chosen token.
     pub logprobs: Option<&'j Logprobs>,
+    /// Output known in advance, decoded along instead of drafts.
+    pub follow: Option<&'j Follow>,
 }
 
 /// An encoded image, or a sound as one row of an image, whose rows take the

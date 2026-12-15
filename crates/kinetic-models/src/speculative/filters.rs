@@ -68,6 +68,7 @@ pub(super) fn xtc(
 }
 
 /// The settings and state of Mirostat; `mu` starts at twice `tau`.
+#[derive(Clone)]
 pub(super) struct Mirostat {
     pub version: u8,
     pub tau: f32,

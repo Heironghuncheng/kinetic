@@ -61,7 +61,7 @@ pub use lookup::Lookup;
 pub use mtp::{MtpDrafter, Predictor};
 pub use policy::{Greedy, Policy};
 pub use reach::Reach;
-pub use sampler::{Sampler, Sampling};
+pub use sampler::{Judgement, Sampler, Sampling, FARTHEST};
 pub use session::SessionIndex;
 pub use target::Target;
 
@@ -268,13 +268,62 @@ impl<D> Decoder<D> {
             let chances = self.reach.chances(draft.len(), self.whole);
             draft.truncate(self.costs.best_len(&chances));
         }
+        self.verify(model, policy, state, context, draft, stop, Some(start))
+    }
+
+    /// [`Decoder::step`] with `draft`, tokens known in advance such as the
+    /// output a receipt records, for the draft: verified as one chain in
+    /// one pass however long it is, so it must fit the rows a pass of the
+    /// model verifies. What is kept is what plain decoding gives, whatever
+    /// `draft` holds.
+    pub fn step_along<M: Target, P: Policy<M>>(
+        &mut self,
+        model: &M,
+        policy: &mut P,
+        state: &mut M::State,
+        context: &mut Vec<u32>,
+        draft: &[u32],
+        stop: impl Fn(u32) -> bool,
+    ) -> Step
+    where
+        D: Drafter<M>,
+    {
+        let next = self.next.take().expect("no token chosen: prefill first");
+        context.push(next);
+        let draft = match stop(next) {
+            true => Draft::default(),
+            false => Draft::chain(draft.to_vec()),
+        };
+        self.verify(model, policy, state, context, draft, stop, None)
+    }
+
+    /// Runs the last token of `context` with `draft` after it and keeps
+    /// what `policy` agrees with down one path. A step that `started` at a
+    /// time tunes drafting by how it went.
+    #[allow(clippy::too_many_arguments)]
+    fn verify<M: Target, P: Policy<M>>(
+        &mut self,
+        model: &M,
+        policy: &mut P,
+        state: &mut M::State,
+        context: &mut Vec<u32>,
+        mut draft: Draft,
+        stop: impl Fn(u32) -> bool,
+        started: Option<Instant>,
+    ) -> Step
+    where
+        D: Drafter<M>,
+    {
+        let next = context[context.len() - 1];
         if draft.is_empty() {
             let (scores, hidden) = policy.score(model, state, &[next], false);
             self.drafter.observe(model, &[next], &hidden);
             if !stop(next) {
                 self.next = Some(policy.choose(model, &scores, 0, context));
             }
-            self.costs.record(1, start.elapsed());
+            if let Some(start) = started {
+                self.costs.record(1, start.elapsed());
+            }
             return Step {
                 tokens: 1,
                 drafted: 0,
@@ -321,8 +370,10 @@ impl<D> Decoder<D> {
             .copied()
             .collect();
         self.drafter.observe(model, &kept, &kept_hidden);
-        self.tune_draft_len(path.len() - 1, draft.depth());
-        self.costs.record(tokens.len(), start.elapsed());
+        if let Some(start) = started {
+            self.tune_draft_len(path.len() - 1, draft.depth());
+            self.costs.record(tokens.len(), start.elapsed());
+        }
         self.next = drawn;
         Step {
             tokens: path.len(),

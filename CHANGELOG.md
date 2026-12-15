@@ -28,6 +28,18 @@ the rules in [Versioning](https://veloresearch.github.io/kinetic/versioning.html
 - Audio input: `kinetic run --audio FILE`, `/audio PATH` in chat and
   OpenAI `input_audio` parts in the server, with the new `kinetic-audio`
   crate.
+- `kinetic verify-receipt` checks a receipt in one pass: the recorded
+  output goes in as drafts, as many tokens a pass as RAD-1 verifies, and
+  the receipt's sampler is replayed over each row, which gives the rerun's
+  verdict in about a third of the time on 500-token answers on the CPU. `--rerun` keeps the token-by-token rerun.
+- Receipts from another device class are checked by margin: every recorded
+  token must be chosen here, or be chosen were each logit off by at most a
+  tolerance (`--tolerance`, 0.5 nat by default), and tokens within it are
+  reported as near ties. `--any-device` asks for this on the receipt's own
+  class. It is evidence, not proof; see
+  [Receipts](https://veloresearch.github.io/kinetic/receipts.html#across-devices).
+- `POST /v1/receipts/verify` checks a receipt against the model the server
+  holds.
 
 ### Devices
 

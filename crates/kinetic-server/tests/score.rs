@@ -31,6 +31,7 @@ fn parity(backend: &mut dyn Backend, vocab: usize) {
         grammar: None,
         images: &[],
         logprobs: None,
+        follow: None,
     };
     let mut chosen = None;
     backend.generate(&PROMPT, &job, &mut |tokens| {

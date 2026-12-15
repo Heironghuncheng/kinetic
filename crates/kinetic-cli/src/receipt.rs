@@ -1,10 +1,10 @@
 //! Receipts from the command line: what each run records about its device,
-//! and `kinetic verify-receipt`, which reruns one.
+//! and `kinetic verify-receipt`, which checks one.
 
 use std::path::{Path, PathBuf};
 
 use clap::ValueEnum;
-use kinetic_server::receipt::{self, Device as ReceiptDevice, ModelFile};
+use kinetic_server::receipt::{self, Check, Device as ReceiptDevice, ModelFile, Verdict};
 use kinetic_server::{Engine, Prompt, Receipt, Receipts, Request};
 use serde_json::{Map, Value};
 
@@ -112,12 +112,14 @@ fn flag_value(v: impl ValueEnum) -> Value {
         .map_or(Value::Null, |p| p.get_name().into())
 }
 
-/// The runtime that reruns a receipt alone: one request at a time, no
-/// drafts, no prompt cache, with the load settings it records.
-fn rerun_runtime(
+/// The runtime that checks a receipt alone: one request at a time, no
+/// prompt cache, with the load settings it records; drafts only when they
+/// carry the receipt's output.
+fn check_runtime(
     r: &Receipt,
     device: Option<Device>,
     threads: Option<usize>,
+    drafts: bool,
 ) -> Result<RuntimeArgs> {
     let s = &r.device.settings;
     if s.contains_key("lora") {
@@ -142,7 +144,10 @@ fn rerun_runtime(
     } else {
         Device::Cpu
     });
-    let mut off = vec![Tech::Rad1, Tech::WarmStart, Tech::ZeroWait, Tech::Convoy];
+    let mut off = vec![Tech::WarmStart, Tech::ZeroWait, Tech::Convoy];
+    if !drafts {
+        off.push(Tech::Rad1);
+    }
     // prompts on a device's matrix units give their own bits
     if s.get(COOPMAT).and_then(Value::as_bool) != Some(true) {
         off.push(Tech::Coopmat);
@@ -210,7 +215,15 @@ pub fn save(
     }
 }
 
-/// `kinetic verify-receipt`: reruns the receipt in `file` alone, with the
+/// How `kinetic verify-receipt` checks a receipt.
+pub enum How {
+    /// Reruns the request token by token, drafting off.
+    Rerun,
+    /// Feeds the receipt's output as drafts, as many a pass as drafts go.
+    Check(Check),
+}
+
+/// `kinetic verify-receipt`: checks the receipt in `file` alone, with the
 /// model at `model` or where the receipt says, and reports whether every
 /// output token matches.
 pub fn verify(
@@ -218,6 +231,7 @@ pub fn verify(
     model: Option<PathBuf>,
     device: Option<Device>,
     threads: Option<usize>,
+    how: How,
 ) -> Result<()> {
     let text = std::fs::read_to_string(file).map_err(|e| format!("{}: {e}", file.display()))?;
     let r = Receipt::parse(&text)?;
@@ -252,20 +266,121 @@ pub fn verify(
         local.path.display(),
         &here.blake3[..16]
     );
-    let runtime = rerun_runtime(&r, device, threads)?;
+    let check = match how {
+        How::Rerun => None,
+        How::Check(check) => Some(check),
+    };
+    let runtime = check_runtime(&r, device, threads, check.is_some())?;
     with_engine(&local, None, &runtime, Some(1), |engine, _, _| {
-        let request = r.request()?;
-        let c = engine.complete_tokens(
-            r.prompt.ids.clone(),
-            &Prompt::raw(""),
-            &request,
-            None,
-            &mut |_, _| true,
-        )?;
-        let receipts = engine.receipts().ok_or("this engine makes no receipts")?;
-        let rerun = receipts.make(r.input.clone(), r.sampling.constraint.clone(), &request, &c)?;
-        report(engine, &r, &rerun)
+        let Some(check) = check else {
+            return rerun(engine, &r);
+        };
+        let verdicts = receipt::check(engine, &r, check)?;
+        for v in &verdicts {
+            print_verdict(engine, &r, v);
+        }
+        let last = verdicts.last().ok_or("no verdict")?;
+        let label = if last.holds() { "note:" } else { "why:" };
+        for reason in &last.reasons {
+            println!("{label:<11}{reason}");
+        }
+        match last.holds() {
+            true => Ok(()),
+            false => Err("the output does not match the receipt".into()),
+        }
     })
+}
+
+/// Reruns the receipt's request token by token and reports how it compares.
+fn rerun(engine: &Engine, r: &Receipt) -> Result<()> {
+    let request = r.request()?;
+    let c = engine.complete_tokens(
+        r.prompt.ids.clone(),
+        &Prompt::raw(""),
+        &request,
+        None,
+        &mut |_, _| true,
+    )?;
+    let receipts = engine.receipts().ok_or("this engine makes no receipts")?;
+    let rerun = receipts.make(r.input.clone(), r.sampling.constraint.clone(), &request, &c)?;
+    report(engine, r, &rerun)
+}
+
+fn print_verdict(engine: &Engine, r: &Receipt, v: &Verdict) {
+    let token = |t| piece(engine, t);
+    let tolerance = v.tolerance.unwrap_or_default();
+    match (v.check, v.difference) {
+        ("exact", None) => println!(
+            "one pass:  identical, {} of {} output tokens on {} (BLAKE3 {})",
+            v.matched,
+            v.tokens,
+            v.device,
+            v.blake3.as_deref().map_or("", |h| &h[..16])
+        ),
+        ("exact", Some(d)) => println!(
+            "one pass:  differs at output token {}: the receipt has {}, here {}",
+            d.position,
+            token(d.receipt),
+            token(d.here)
+        ),
+        (_, None) => {
+            let ties = match v.near_ties.as_slice() {
+                [] => "no near ties".to_owned(),
+                ties => {
+                    let at: Vec<String> = ties.iter().map(|t| t.position.to_string()).collect();
+                    let widest = ties.iter().map(|t| t.margin).fold(0.0, f32::max);
+                    let s = if ties.len() == 1 { "" } else { "s" };
+                    format!(
+                        "{} near tie{s} at position{s} {} (margin {widest:.3} nat)",
+                        ties.len(),
+                        at.join(", ")
+                    )
+                }
+            };
+            println!(
+                "across:    consistent, {} of {} output tokens chosen as recorded on {}, {ties}, tolerance {tolerance} nat",
+                v.matched, v.tokens, v.device
+            );
+        }
+        (_, Some(d)) => match d.margin {
+            Some(m) if m.is_finite() => println!(
+                "across:    inconsistent at output token {}: the receipt has {}, here {} is chosen, and the receipt's token needs logits {m:.3} nat apart to be chosen, past the tolerance of {tolerance} nat",
+                d.position,
+                token(d.receipt),
+                token(d.here)
+            ),
+            Some(_) => println!(
+                "across:    inconsistent at output token {}: the receipt has {}, here {} is chosen, and no difference of the logits up to {} nat makes the receipt's the choice",
+                d.position,
+                token(d.receipt),
+                token(d.here),
+                receipt::FARTHEST
+            ),
+            None => println!(
+                "across:    inconsistent at output token {}: the receipt has {}, here {}",
+                d.position,
+                token(d.receipt),
+                token(d.here)
+            ),
+        },
+    }
+    if v.check == "exact" && !v.holds() && v.reasons.is_empty() {
+        let why = match r.signature {
+            Some(_) => "same build, device class and settings, so this is a bug; please report it",
+            None => "same build, device class and settings: the unsigned receipt was edited, or this is a bug",
+        };
+        println!("why:       {why}");
+    }
+}
+
+fn piece(engine: &Engine, t: Option<u32>) -> String {
+    match t {
+        Some(id) => format!(
+            "{id} {:?}",
+            String::from_utf8_lossy(engine.tokenizer().piece(id))
+        ),
+        None => "nothing (the output ended)".into(),
+    }
 }
 
 fn report(engine: &Engine, r: &Receipt, rerun: &Receipt) -> Result<()> {
@@ -283,17 +398,10 @@ fn report(engine: &Engine, r: &Receipt, rerun: &Receipt) -> Result<()> {
         }
         return Ok(());
     };
-    let token = |t: Option<u32>| match t {
-        Some(id) => format!(
-            "{id} {:?}",
-            String::from_utf8_lossy(engine.tokenizer().piece(id))
-        ),
-        None => "nothing (the output ended)".into(),
-    };
     println!(
         "rerun:     differs at output token {at}: the receipt has {}, the rerun {}",
-        token(want),
-        token(got)
+        piece(engine, want),
+        piece(engine, got)
     );
     if cmp.reasons.is_empty() && r.signature.is_some() {
         println!(
