@@ -28,6 +28,11 @@ pub(super) enum Place {
 /// the product on the device take longer.
 pub(super) const COPY_FROM: usize = 4;
 
+/// Most experts of a lent layer staged at once while the host waits for
+/// the device, so that it does not stay staging long after the device is
+/// ready.
+const WAIT_STAGING: usize = 4;
+
 /// Most experts one layer adds to the queue of copies into the cache, so
 /// that a layer of rare experts does not evict common ones at once.
 const ADMITTED_PER_LAYER: usize = 2;
@@ -283,7 +288,8 @@ impl Offload<'_> {
     /// then queued copies into the cache.
     pub fn wait(&mut self, ready: &Event) -> kinetic_cuda::Result<()> {
         while !ready.is_done()? {
-            if !self.stage_ring(usize::MAX)? && !self.stage_next()? {
+            let staged = self.stage_ring(usize::MAX)? || self.stage_lent(None, WAIT_STAGING)?;
+            if !staged && !self.stage_next()? {
                 return ready.synchronize();
             }
         }

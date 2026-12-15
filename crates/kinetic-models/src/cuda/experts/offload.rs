@@ -4,6 +4,7 @@ use std::time::Instant;
 use kinetic_cuda::{DeviceBuffer, Event, ExpertArena, ExpertTables, PinnedBuffer, Stream};
 
 use super::cache::{ExpertCache, SlotLayout};
+use super::lend::Lent;
 use super::place::Place;
 use super::plan::{self, Plan};
 use super::ring::Ring;
@@ -116,6 +117,20 @@ pub(in crate::cuda) struct Offload<'m> {
     /// When the cache holds every expert, each layer's slot per expert, and
     /// routing stays on the device.
     pub(super) resident: Option<Vec<DeviceBuffer<u32>>>,
+    /// What runs after a layer, whose experts are copied ahead.
+    pub next: Next,
+    /// Whole layers in the memory of the cache, while a long prompt runs.
+    pub(super) lent: Option<Lent>,
+}
+
+/// What runs after a layer of a batch: the next layer of the batch, the
+/// same layer of the next batch where batches run layer by layer, or
+/// neither soon enough to copy experts ahead for it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(in crate::cuda) enum Next {
+    Layer,
+    Batch,
+    Other,
 }
 
 impl<'m> Offload<'m> {
@@ -185,6 +200,8 @@ impl<'m> Offload<'m> {
                 Event::new(&gpu.ctx).map_err(err)?,
             ],
             resident: None,
+            next: Next::Layer,
+            lent: None,
         };
         off.costs = off.measure_costs(gpu).map_err(err)?;
         off.plan.host_rate = 1.0 / off.costs.host;

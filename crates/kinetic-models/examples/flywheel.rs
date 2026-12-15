@@ -2,7 +2,7 @@
 //! experts offloaded, reporting the placement plan, speeds and how the
 //! expert cache did.
 //!
-//! cargo run --release -p kinetic-models --features cuda --example flywheel -- model.gguf 1,2,3 [n] [context]
+//! cargo run --release -p kinetic-models --features cuda --example flywheel -- model.gguf 1,2,3|@ids.txt [n] [context]
 
 use std::time::Instant;
 
@@ -14,9 +14,14 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let path = args
         .next()
         .ok_or("usage: flywheel <model.gguf> <ids> [n] [context]")?;
-    let ids: Vec<u32> = args
-        .next()
-        .ok_or("missing ids")?
+    let ids = args.next().ok_or("missing ids")?;
+    // a long prompt's ids come from a file, past what a command line holds
+    let ids = match ids.strip_prefix('@') {
+        Some(path) => std::fs::read_to_string(path)?,
+        None => ids,
+    };
+    let ids: Vec<u32> = ids
+        .trim()
         .split(',')
         .map(str::parse)
         .collect::<Result<_, _>>()?;

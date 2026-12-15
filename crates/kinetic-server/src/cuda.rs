@@ -172,14 +172,10 @@ impl<'a> CudaBackend<'a> {
         self
     }
 
-    /// Most prompt tokens to hand the model at once: several batches when
-    /// it is split over GPUs, which overlap them, and one batch otherwise,
-    /// so a model on one GPU cuts its prompts as it always has.
+    /// Most prompt tokens to hand the model at once; see
+    /// [`CudaModel::prefill_call`].
     fn prefill_call(&self) -> usize {
-        match self.gpu.device_split().len() {
-            1 => self.gpu.prefill_batch(),
-            _ => self.gpu.prefill_call(),
-        }
+        self.gpu.prefill_call()
     }
 
     /// Another backend on the same device and weights, with a sequence and

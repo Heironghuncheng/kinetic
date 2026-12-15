@@ -2,7 +2,11 @@
 //! the streams of every token are a buffer of their own, each block's input
 //! is mixed from them and its output added back to each; see `Streams`.
 
-use kinetic_cuda::{Batch, DeviceBuffer, DeviceMatrix, Flow, GemvInput, Graph, StreamShape};
+use std::ops::Range;
+
+use kinetic_cuda::{
+    Batch, DeviceBuffer, DeviceMatrix, Flow, GemvInput, Graph, PinnedBuffer, Stream, StreamShape,
+};
 
 use super::experts::{ExpertWork, Offload};
 use super::layer::{CudaLayer, CudaMixer, LayerState};
@@ -162,16 +166,8 @@ impl CudaStreams {
         } = work;
         let b = streams.as_mut().expect("a state of a model with streams");
         let experts = experts.as_mut().expect("a state of an expert model");
-        for ((layer, state), host) in layers.iter().zip(states.iter_mut()).zip(&model.layers) {
-            if let (CudaMixer::Ngram(g), LayerState::Ngram(st), Mixer::Ngram(host)) =
-                (&layer.mixer, state, &host.mixer)
-            {
-                g.read_table(host, st, batch.pos(), tokens)?;
-            }
-        }
-        let routed: Vec<usize> = (0..layers.len())
-            .filter(|&i| layers[i].experts.is_some())
-            .collect();
+        read_tables(model, layers, states, batch, tokens, 0..layers.len())?;
+        let routed = routed_layers(layers);
         if b.graphs.len() <= n {
             b.graphs.resize_with(n + 1, Vec::new);
         }
@@ -196,14 +192,17 @@ impl CudaStreams {
                 )?;
             }
             let mut queue_part = || {
-                let run = Part {
+                let mut run = Part {
                     states: &mut *states,
                     b: &mut *b,
                     experts: &mut *experts,
                     scratch: &mut *scratch,
                     batch,
                 };
-                self.part(gpu, layers, &routed, part, run, offload, flow)
+                if let Some(p) = part.checked_sub(1) {
+                    self.absorb(gpu, layers, &routed, p, &mut run, offload)?;
+                }
+                self.advance(gpu, layers, &routed, part, &mut run, offload, flow)
             };
             if replay {
                 graphs[part].launch(&gpu.stream)?;
@@ -219,20 +218,46 @@ impl CudaStreams {
         Ok(())
     }
 
-    /// Queues part `part`, the work between the read-back of the routing of
-    /// the layers `routed[part - 1]` and `routed[part]`: the first one's
-    /// experts gathered into its output and added to the streams, or the
-    /// streams made for the first part, the layers between, and the second
-    /// one up to its scores and their read-back; the head's mix after the
-    /// last.
+    /// Queues the experts of the layer `routed[p]` gathered into its output
+    /// and added to the streams, which ends part `p + 1`'s wait for them.
+    pub(super) fn absorb(
+        &self,
+        gpu: &Gpu,
+        layers: &[CudaLayer],
+        routed: &[usize],
+        p: usize,
+        run: &mut Part,
+        offload: &Offload,
+    ) -> kinetic_cuda::Result<()> {
+        let n = run.batch.len();
+        let moe = layers[routed[p]]
+            .experts
+            .as_ref()
+            .expect("a layer with experts");
+        moe.gather(p, gpu, &mut run.scratch.y, run.experts, offload, n)?;
+        let (k, b) = (&gpu.kernels, &mut *run.b);
+        k.stream_add(
+            &self.shape,
+            &mut b.wide,
+            &run.scratch.y,
+            &b.weights,
+            n,
+            &gpu.stream,
+        )
+    }
+
+    /// Queues the rest of part `part` after [`CudaStreams::absorb`], up to
+    /// the read-back of the routing of the layer `routed[part]`: the streams
+    /// made for the first part, the layers before that one, and that one up
+    /// to its scores and their read-back; the head's mix after the last.
     #[allow(clippy::too_many_arguments)]
-    fn part(
+    pub(super) fn advance(
         &self,
         gpu: &Gpu,
         layers: &[CudaLayer],
         routed: &[usize],
         part: usize,
-        run: Part,
+        run: &mut Part,
         offload: &Offload,
         flow: Flow,
     ) -> kinetic_cuda::Result<()> {
@@ -246,13 +271,7 @@ impl CudaStreams {
         } = run;
         let n = batch.len();
         let first = match part.checked_sub(1) {
-            Some(p) => {
-                let l = routed[p];
-                let moe = layers[l].experts.as_ref().expect("a layer with experts");
-                moe.gather(p, gpu, &mut s.y, experts, offload, n)?;
-                k.stream_add(shape, &mut b.wide, &s.y, &b.weights, n, stream)?;
-                l + 1
-            }
+            Some(p) => routed[p] + 1,
             None => {
                 k.stream_spread(shape, &mut b.wide, &s.x, n, stream)?;
                 0
@@ -282,15 +301,47 @@ impl CudaStreams {
         }
         Ok(())
     }
+
+    /// Values of the streams per token.
+    pub(super) fn width(&self) -> usize {
+        self.shape.width()
+    }
+}
+
+/// The layers of `layers` with routed experts.
+pub(super) fn routed_layers(layers: &[CudaLayer]) -> Vec<usize> {
+    (0..layers.len())
+        .filter(|&i| layers[i].experts.is_some())
+        .collect()
+}
+
+/// Reads the n-gram tables of the layers `range` for `tokens`, which
+/// `batch` holds.
+pub(super) fn read_tables(
+    model: &Model,
+    layers: &[CudaLayer],
+    states: &mut [LayerState],
+    batch: &Batch,
+    tokens: &[u32],
+    range: Range<usize>,
+) -> kinetic_cuda::Result<()> {
+    for i in range {
+        if let (CudaMixer::Ngram(g), LayerState::Ngram(st), Mixer::Ngram(host)) =
+            (&layers[i].mixer, &mut states[i], &model.layers[i].mixer)
+        {
+            g.read_table(host, st, batch.pos(), tokens)?;
+        }
+    }
+    Ok(())
 }
 
 /// The state's buffers one part runs on.
-struct Part<'a> {
-    states: &'a mut [LayerState],
-    b: &'a mut StreamBuffers,
-    experts: &'a mut ExpertWork,
-    scratch: &'a mut Scratch,
-    batch: &'a Batch,
+pub(super) struct Part<'a> {
+    pub states: &'a mut [LayerState],
+    pub b: &'a mut StreamBuffers,
+    pub experts: &'a mut ExpertWork,
+    pub scratch: &'a mut Scratch,
+    pub batch: &'a Batch,
 }
 
 impl StreamBuffers {
@@ -298,6 +349,40 @@ impl StreamBuffers {
     /// `out` holds, to `out`.
     pub fn read(&self, out: &mut [f32]) -> kinetic_cuda::Result<()> {
         self.wide.copy_range_to(0, out)
+    }
+
+    /// Queues setting the streams of the first rows to `range` of `rows`.
+    ///
+    /// # Safety
+    ///
+    /// `range` of `rows` must not be written, nor `rows` freed, until the
+    /// stream has passed the copy.
+    pub unsafe fn load_from(
+        &mut self,
+        rows: &PinnedBuffer<f32>,
+        range: Range<usize>,
+        stream: &Stream,
+    ) -> kinetic_cuda::Result<()> {
+        // SAFETY: the caller vouches for `rows`.
+        unsafe { rows.upload(range, &mut self.wide, 0, stream) }
+    }
+
+    /// Queues copying the streams of the first `len` values into `rows`
+    /// from `at`.
+    ///
+    /// # Safety
+    ///
+    /// Those values of `rows` must not be read or written, nor `rows` freed,
+    /// until the stream has passed the copy.
+    pub unsafe fn save_to(
+        &self,
+        rows: &mut PinnedBuffer<f32>,
+        at: usize,
+        len: usize,
+        stream: &Stream,
+    ) -> kinetic_cuda::Result<()> {
+        // SAFETY: the caller vouches for `rows`.
+        unsafe { rows.download(at, &self.wide, 0..len, stream) }
     }
 
     pub fn size_bytes(&self) -> usize {

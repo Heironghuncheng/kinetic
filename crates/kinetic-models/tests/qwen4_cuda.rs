@@ -556,7 +556,7 @@ fn a_reset_state_is_a_fresh_one(gpu: &CudaModel) {
 /// A prompt long enough to run in prefill passes gives the same bits cut
 /// anywhere on the prefill grid.
 fn prompt_cuts_change_no_bit(gpu: &CudaModel) {
-    let prompt: Vec<u32> = (0..96).map(|i| (i * 7 % 59) as u32).collect();
+    let prompt: Vec<u32> = (0..120).map(|i| (i * 7 % 59) as u32).collect();
     let run = |cuts: &[usize]| {
         let mut state = gpu.new_state().unwrap();
         let (mut hidden, mut logits) = (Vec::new(), Vec::new());
@@ -570,6 +570,9 @@ fn prompt_cuts_change_no_bit(gpu: &CudaModel) {
         (hidden, logits)
     };
     assert!(run(&[0, 96]) == run(&[0, 32, 64, 96]));
+    // a prompt of several batches, which run layer by layer with experts
+    // off the device, gives the bits of its batches run one by one
+    assert!(run(&[0, 120]) == run(&[0, 96, 112, 120]));
 }
 
 /// A state cut back to a mark, as the server cuts a conversation it

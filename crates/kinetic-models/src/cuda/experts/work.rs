@@ -166,8 +166,11 @@ impl ExpertWork {
         let mut cached: Vec<(u32, Vec<usize>)> = Vec::new();
         let mut transit: Vec<(u32, Vec<usize>)> = Vec::new();
         let mut host = Vec::new();
+        // each expert's list, in the order experts first come
+        let mut list_of: Vec<Option<usize>> = vec![None; place.len()];
         for (s, p) in picks.iter().enumerate() {
-            let (list, slot) = match place[p.expert as usize] {
+            let e = p.expert as usize;
+            let (list, slot) = match place[e] {
                 Place::Device(slot) => (&mut cached, slot),
                 Place::Transit(at) => (&mut transit, at),
                 Place::Host => {
@@ -176,9 +179,12 @@ impl ExpertWork {
                 }
                 Place::Unused => unreachable!("a picked expert has a place"),
             };
-            match list.iter_mut().find(|(x, _)| *x == slot) {
-                Some((_, slots)) => slots.push(s),
-                None => list.push((slot, vec![s])),
+            match list_of[e] {
+                Some(i) => list[i].1.push(s),
+                None => {
+                    list_of[e] = Some(list.len());
+                    list.push((slot, vec![s]));
+                }
             }
         }
         transit.sort_unstable_by_key(|&(at, _)| at);

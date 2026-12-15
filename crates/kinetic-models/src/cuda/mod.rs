@@ -45,6 +45,7 @@ mod staging;
 mod streams;
 mod target;
 mod tensor;
+mod tiles;
 
 use std::cell::{Cell, RefCell};
 use std::ops::Range;
@@ -907,13 +908,20 @@ impl<'m> CudaModel<'m> {
         self.prefill
     }
 
-    /// Most tokens a server hands a model split over several GPUs at once
-    /// while running a prompt: several batches, so that the first GPU runs
-    /// the next batch while the last finishes this one. The model cuts them
-    /// into the batches separate calls would run, so the results are the
-    /// same; the host holds their hidden rows meanwhile.
+    /// Most tokens a server hands the model at once while running a
+    /// prompt: over several GPUs several batches, so that the first GPU runs
+    /// the next batch while the last finishes this one; a tile of batches
+    /// where they run layer by layer (see `tiles.rs`); one batch otherwise.
+    /// The model cuts them into the batches separate calls would run, so
+    /// the results are the same; the host holds their hidden rows meanwhile.
     pub fn prefill_call(&self) -> usize {
-        PREFILL_CALL_BATCHES * self.prefill
+        if !self.shards.is_empty() {
+            return PREFILL_CALL_BATCHES * self.prefill;
+        }
+        match self.tiles(2) {
+            true => self.tile_batches() * self.prefill,
+            false => self.prefill,
+        }
     }
 
     /// Device bytes held by `state`.
@@ -1116,6 +1124,11 @@ impl<'m> CudaModel<'m> {
                 batches(tokens, state.pos, since.is_none(), self.batch_rows()).collect()
             }
         };
+        if since.is_none() && self.tiles(chunks.len()) {
+            self.forward_tiles(state, &chunks, all_rows, logits, &mut out)?;
+            return Ok(out);
+        }
+        self.give_back_layers()?;
         let mut at = 0;
         while at < chunks.len() {
             // Two passes that read no logits run at once where they can.
