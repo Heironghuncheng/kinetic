@@ -44,7 +44,9 @@ use kinetic_gguf::{Gguf, GgufFile, TensorSource};
 use kinetic_models::lora::{Adapted, Adapter};
 use kinetic_models::speculative::{companion_taps, find_companion, load_companion};
 use kinetic_models::warm::{self, Warm};
-use kinetic_models::{Dflash2, Embedder, Model, RopeScaling, ScalingKind};
+#[cfg(feature = "cuda")]
+use kinetic_models::Dflash2;
+use kinetic_models::{Embedder, Model, RopeScaling, ScalingKind};
 use kinetic_server::receipt::Check;
 use kinetic_server::{Backend, CpuBackend, Embeddings, Engine, Request, Sampling};
 use kinetic_vision::VisionEncoder;
@@ -532,6 +534,7 @@ enum KvStore {
     Q8Ternary,
 }
 
+#[cfg(feature = "cuda")]
 impl KvStore {
     fn rounding(self) -> Option<kinetic_models::kv_blocks::KvRounding> {
         use kinetic_models::kv_blocks::{KvRounding, Rounding};
@@ -1254,6 +1257,7 @@ fn default_slots(model: &Model, context: usize) -> usize {
 /// reads.
 struct Draft<'a> {
     file: &'a GgufFile,
+    #[cfg(feature = "cuda")]
     dflash2: Option<Dflash2<'a>>,
     tapped: Option<Model<'a>>,
 }
@@ -1265,6 +1269,7 @@ impl<'a> Draft<'a> {
         scaling: &RopeScaling,
         runtime: &RuntimeArgs,
     ) -> Result<Draft<'a>> {
+        #[cfg(feature = "cuda")]
         let dflash2 = match file.header().architecture() {
             Some("dflash2") => Some(Dflash2::load(file)?),
             _ => None,
@@ -1282,6 +1287,7 @@ impl<'a> Draft<'a> {
         };
         Ok(Draft {
             file,
+            #[cfg(feature = "cuda")]
             dflash2,
             tapped,
         })
