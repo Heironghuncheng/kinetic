@@ -237,6 +237,48 @@ its loop once per pass, so those come first.
 
 See [Devices and offload](devices.md) for what runs where.
 
+## XLC-1
+
+Exact long context. Some models attend to only part of their context:
+Qwen4's sparse attention scores blocks of four positions with a small
+indexer and lets each token attend to its 512 best blocks and its own. The
+keys and values of the whole context are then read sparsely, the way a
+mixture-of-experts layer reads its experts, and XLC-1 keeps them the way
+Flywheel keeps experts:
+
+```text
+GPU memory    [ index keys of every block ][ cache of the blocks attention picks ]
+system RAM    [ keys and values of every block, as many as fit             ]
+disk          [ the rest, in a file next to the system's temporary files    ]
+
+per layer     the indexer scores every block on the GPU
+              picked blocks in the cache  -> attention reads them there
+              picked blocks not there     -> copied in first, from RAM or the file
+              the batch's new rows        -> copied out to RAM
+```
+
+The model makes the selection, and attention reads the values it picks, so
+nothing is approximated: given the same blocks, attention reads the same
+bits, and a run with XLC-1 gives exactly the tokens of a run with every key
+and value on the GPU. The cache keeps the blocks used last, a block used
+often for a little longer, and prompts run in batches whose picked blocks
+fit it together.
+
+XLC-1 turns on by itself when the keys and values would take more than a
+quarter of the GPU's memory, and `--off xlc-1` keeps them on the GPU.
+`--kv-dir` says where the file goes. Offloading the keys and values of
+block-sparse attention is known: ShadowKV, Quest, RetrievalAttention and
+InfiniteHiP keep them off the GPU and fetch the blocks they select, but
+select with their own estimate to approximate dense attention. Here the
+selection is the model's own, so the result is the model's exactly.
+
+Keys and values may also be kept rounded in RAM and on disk, to fit far
+longer contexts: rotated by a Hadamard transform and balanced by scales per
+channel and per position as in KVarN (Muller et al., 2026), then stored in
+two bits or as ternary values with a scale per group (VidKV, Tao et al.,
+2025, rounds values to ternary). This changes the answers, so it is never
+on by default, and receipts record it.
+
 ## References
 
 - Leviathan, Kalman, Matias. *Fast Inference from Transformers via
@@ -257,6 +299,18 @@ See [Devices and offload](devices.md) for what runs where.
   [arXiv:2412.19437](https://arxiv.org/abs/2412.19437)
 - Saxena. *Prompt Lookup Decoding.* 2023.
   [github.com/apoorvumang/prompt-lookup-decoding](https://github.com/apoorvumang/prompt-lookup-decoding)
+- Sun et al. *ShadowKV: KV Cache in Shadows for High-Throughput Long-Context
+  LLM Inference.* 2024. [arXiv:2410.21465](https://arxiv.org/abs/2410.21465)
+- Tang et al. *Quest: Query-Aware Sparsity for Efficient Long-Context LLM
+  Inference.* ICML 2024. [arXiv:2406.10774](https://arxiv.org/abs/2406.10774)
+- Liu et al. *RetrievalAttention: Accelerating Long-Context LLM Inference via
+  Vector Retrieval.* 2024. [arXiv:2409.10516](https://arxiv.org/abs/2409.10516)
+- Lee et al. *InfiniteHiP: Extending Language Model Context Up to 3 Million
+  Tokens on a Single GPU.* 2025. [arXiv:2502.08910](https://arxiv.org/abs/2502.08910)
+- Muller et al. *KVarN: Variance-Normalized KV-Cache Quantization Mitigates
+  Error Accumulation in Reasoning Tasks.* 2026. [arXiv:2606.03458](https://arxiv.org/abs/2606.03458)
+- Tao et al. *Plug-and-Play 1.x-Bit KV Cache Quantization for Video Large
+  Language Models (VidKV).* 2025. [arXiv:2503.16257](https://arxiv.org/abs/2503.16257)
 - Kwon et al. *Efficient Memory Management for Large Language Model Serving
   with PagedAttention* (vLLM). SOSP 2023. [arXiv:2309.06180](https://arxiv.org/abs/2309.06180)
 - Zheng et al. *SGLang: Efficient Execution of Structured Language Model

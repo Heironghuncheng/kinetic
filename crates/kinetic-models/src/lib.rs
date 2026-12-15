@@ -14,6 +14,7 @@ mod embed;
 mod folds;
 mod head;
 mod input;
+pub mod kv_blocks;
 mod loader;
 pub mod lora;
 pub mod memory;

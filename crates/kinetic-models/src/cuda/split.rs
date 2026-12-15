@@ -12,6 +12,7 @@ use kinetic_cuda::KvType;
 
 use super::layer::CudaLayer;
 use super::scratch::Work;
+use super::tiers::KvTiers;
 use super::{cuda_error, CudaModel, Gpu};
 use crate::blocks::MixerState;
 use crate::model::Layer;
@@ -45,6 +46,21 @@ pub struct Placement {
     /// head. Empty means device 0 alone. A device may be named twice, which
     /// splits the layers on it as if over two, for testing the split.
     pub devices: Vec<usize>,
+    /// Keeps the keys and values of attention that selects blocks of
+    /// positions in host memory and a file, with a device cache of the
+    /// blocks in use: `Some(true)` always, `Some(false)` never, `None` when
+    /// they would take more than a quarter of the device memory. Attention
+    /// reads the same values either way.
+    pub kv_offload: Option<bool>,
+    /// The directory of their file; the system's temporary directory by
+    /// default.
+    pub kv_dir: Option<std::path::PathBuf>,
+    /// Rounds the keys and values that XLC-1 keeps off the device, which
+    /// changes outputs; `None` keeps them exact.
+    pub kv_rounding: Option<crate::kv_blocks::KvRounding>,
+    /// The sizes and the directory of those tiers, in place of ones made
+    /// from the device and host memory.
+    pub kv_tiers: Option<KvTiers>,
 }
 
 /// What [`upload_layers`] fits a run of layers beside.

@@ -60,10 +60,7 @@ impl CudaMixer {
                 }
                 out
             }
-            (CudaMixer::Sparse(a), LayerState::Sparse(s)) => {
-                let (k, v) = save_cache(&s.kv, a.attention().window(), pos)?;
-                vec![k, v, s.keys.save(pos)?]
-            }
+            (CudaMixer::Sparse(a), LayerState::Sparse(s)) => a.save(s, pos)?,
             (CudaMixer::Ngram(g), LayerState::Ngram(s)) => {
                 let (channels, window) = g.conv();
                 let past = (0..g.context() - 1).map(|i| {
@@ -135,9 +132,7 @@ impl CudaMixer {
                 Ok(&bufs[6..])
             }
             (CudaMixer::Sparse(a), LayerState::Sparse(s)) => {
-                load_cache(&mut s.kv, a.attention().window(), pos, bufs[0], bufs[1])?;
-                s.keys.load(bufs[2])?;
-                a.pool_loaded(gpu, s, pos)?;
+                a.load(gpu, s, pos, [bufs[0], bufs[1], bufs[2]])?;
                 Ok(&bufs[3..])
             }
             (CudaMixer::Ngram(g), LayerState::Ngram(s)) => {
@@ -319,8 +314,12 @@ impl CudaModel<'_> {
         let marks = &state.marks;
         let saved = |i: usize| mark.and_then(|m| marks[m].layers[i].as_ref());
         for (i, (gpu, layer, ls)) in self.device_layers(&mut state.work).enumerate() {
-            if let Some(s) = saved(self.front + i) {
-                layer.mixer.load(gpu, ls, to, &s.buffers())?;
+            match (saved(self.front + i), &layer.mixer, ls) {
+                (Some(s), _, ls) => {
+                    layer.mixer.load(gpu, ls, to, &s.buffers())?;
+                }
+                (None, CudaMixer::Sparse(a), LayerState::Sparse(s)) => a.cut(s, to)?,
+                _ => {}
             }
         }
         state.marks.retain(|m| m.pos <= to);

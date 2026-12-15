@@ -52,6 +52,17 @@ pub(crate) struct Keep {
 }
 
 impl Keep {
+    /// The complete blocks of `blocks` that token `t` keeps, in order.
+    #[cfg(test)]
+    fn kept(&self, t: usize, blocks: usize) -> Vec<usize> {
+        match &self.blocks[t] {
+            Some(kept) => (0..blocks)
+                .filter(|&b| kept.get(b) != Some(&false))
+                .collect(),
+            None => (0..blocks).collect(),
+        }
+    }
+
     /// Sets the scores of the positions token `t` does not keep to minus
     /// infinity.
     pub(super) fn mask(&self, t: usize, scores: &mut [f32]) {
@@ -217,3 +228,6 @@ fn best(scores: &[f32], top: usize) -> Vec<bool> {
     order[..top].iter().for_each(|&b| kept[b] = true);
     kept
 }
+
+#[cfg(test)]
+mod tests;

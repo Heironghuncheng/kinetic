@@ -380,6 +380,16 @@ struct RuntimeArgs {
     /// How the CUDA cache stores values, as --cache-type-k
     #[arg(long, value_enum, value_name = "TYPE", default_value_t = CacheType::F16)]
     cache_type_v: CacheType,
+    /// Directory for the file of keys and values that XLC-1 keeps beyond
+    /// RAM [default: the system's temporary directory]
+    #[arg(long, value_name = "DIR")]
+    kv_dir: Option<PathBuf>,
+    /// How XLC-1 keeps keys and values in RAM and on disk: exactly, or
+    /// rounded after KVarN's rotation and balancing, which changes outputs:
+    /// kvarn2 in two bits, ternary in under two, q8-ternary with keys in
+    /// eight bits and values ternary
+    #[arg(long, value_enum, value_name = "FORMAT", default_value_t = KvStore::F16)]
+    kv_store: KvStore,
     /// Sign receipts with this Ed25519 secret key: 32 bytes or 64 hex digits
     #[arg(long, value_name = "FILE")]
     sign_key: Option<PathBuf>,
@@ -446,6 +456,27 @@ struct OffArg {
         hide_possible_values = true
     )]
     off: Vec<Tech>,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, ValueEnum)]
+enum KvStore {
+    F16,
+    Kvarn2,
+    Ternary,
+    Q8Ternary,
+}
+
+impl KvStore {
+    fn rounding(self) -> Option<kinetic_models::kv_blocks::KvRounding> {
+        use kinetic_models::kv_blocks::{KvRounding, Rounding};
+        let (k, v) = match self {
+            KvStore::F16 => return None,
+            KvStore::Kvarn2 => (Rounding::TwoBit, Rounding::TwoBit),
+            KvStore::Ternary => (Rounding::Ternary, Rounding::Ternary),
+            KvStore::Q8Ternary => (Rounding::Q8, Rounding::Ternary),
+        };
+        Some(KvRounding { k, v })
+    }
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, ValueEnum)]
@@ -1129,6 +1160,9 @@ fn cuda_backend<'a>(
         eager: runtime.is_off(Tech::Torque),
         cache_k: runtime.cache_type_k.into(),
         cache_v: runtime.cache_type_v.into(),
+        kv_offload: runtime.is_off(Tech::Xlc1).then_some(false),
+        kv_dir: runtime.kv_dir.clone(),
+        kv_rounding: runtime.kv_store.rounding(),
         ..kinetic_models::cuda::Placement::default()
     };
     let gpu = match kinetic_server::CudaBackend::with_placement(model, context, placement) {
