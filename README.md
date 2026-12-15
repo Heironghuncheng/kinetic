@@ -573,7 +573,7 @@ Examples: [Python, C and Rust](https://veloresearch.github.io/kinetic/bindings.h
 | Gemma 4 | `gemma4` | E2B and E4B with images, 12B and 31B; the 26B A4B mixture of experts on the CPU |
 | Qwen3, Qwen2.5 | `qwen3`, `qwen2` | thinking and tool calls |
 | Llama 3, Mistral, Mistral Nemo, SmolLM2 | `llama` | |
-| Microsoft Phi-3 Mini 4K Instruct | `phi3` | Tested on CPU and CUDA with Microsoft's Q4_K_M GGUF. 128K is not supported |
+| Microsoft Phi-3 Mini 4K Instruct | `phi3` | Tested on CPU, CUDA and Vulkan with Microsoft's Q4_K_M GGUF. 128K is not supported |
 | Gemma 3 | `gemma3` | |
 | LFM3, LFM2 | `lfm3`, `lfm2` | convolution and attention; LFM3-VL with images, LFM3-Omni with images and sound |
 | Granite 3 and 4.0 | `granite`, `granitehybrid`, `granitemoe` | dense, hybrid, MoE |
@@ -625,12 +625,12 @@ checks every hash and the signature. Format: [FORMAT.md](crates/kinetic-ktc/FORM
 | | CPU | NVIDIA (CUDA) | Vulkan |
 |---|---|---|---|
 | Hardware | x86-64 with AVX2, Apple Silicon | GTX 10, P100, newer | AMD, Intel, NVIDIA; Apple through Metal |
-| Models | all | all text models but Gemma 4 26B A4B | Llama, Qwen, LFM3, Inkling 2 and other MoE |
+| Models | all | all text models but Gemma 4 26B A4B | Llama, Qwen, LFM3, Phi-3 Mini 4K, Inkling 2 and other MoE |
 | Bigger than the GPU | | layer split, MoE offload | MoE offload |
 | Needs | nothing | the NVIDIA driver | the graphics driver |
 
-Vulkan runs Llama, Qwen2.5, Qwen3, Qwen3.5, LFM3 and mixture-of-experts models such as
-Inkling 2 today, also on AMD's older GCN and Vega GPUs. `--device auto`
+Vulkan runs Llama, Qwen2.5, Qwen3, Qwen3.5, LFM3, Phi-3 Mini 4K and mixture-of-experts
+models such as Inkling 2 today, also on AMD's older GCN and Vega GPUs. `--device auto`
 (the default) tries CUDA, then Vulkan, then the CPU, and prints one line
 when it skips a device and why; `--device cuda`, `vulkan` or `cpu` picks one.
 
@@ -789,7 +789,7 @@ faster still.
 <details>
 <summary><b>Does it work with AMD or Intel graphics?</b></summary>
 
-Yes, through Vulkan, for Llama, Qwen2.5, Qwen3, Qwen3.5, LFM3 and
+Yes, through Vulkan, for Llama, Qwen2.5, Qwen3, Qwen3.5, LFM3, Phi-3 Mini 4K and
 mixture-of-experts models such as Inkling 2 today, also on AMD's older GCN and
 Vega GPUs; more architectures are coming. Other models run on the CPU on those
 machines.

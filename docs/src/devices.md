@@ -103,8 +103,9 @@ GPU is used unless `--gpus` names others; see [Several GPUs](#several-gpus).
 ## Vulkan
 
 `--device vulkan` runs models on any GPU with a Vulkan driver: AMD, Intel and
-NVIDIA. Today it runs `llama`, `qwen2`, `qwen3`, `lfm3` and `qwen35` models,
-with drafting and Warm Start, and mixture-of-experts models such as
+NVIDIA. Today it runs `llama`, `qwen2`, `qwen3`, `lfm3`, `qwen35` and Phi-3
+Mini 4K models, with drafting and Warm Start, and mixture-of-experts models
+such as
 Inkling 2 (see [Mixture-of-experts offload](#mixture-of-experts-offload));
 the other architectures are [coming](roadmap.md). Under `auto`, Vulkan is tried after CUDA, so an NVIDIA
 GPU uses CUDA and an AMD or Intel GPU uses Vulkan.

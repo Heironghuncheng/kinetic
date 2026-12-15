@@ -10,7 +10,7 @@ the rules in [Versioning](https://veloresearch.github.io/kinetic/versioning.html
 
 - Microsoft Phi-3 Mini 4K Instruct (`phi3`) on the CPU, tested with
   Microsoft's Q4_K_M GGUF. The 128K variant is not supported.
-- Microsoft Phi-3 Mini 4K Instruct (`phi3`) on CUDA.
+- Microsoft Phi-3 Mini 4K Instruct (`phi3`) on CUDA and Vulkan.
 - Qwen4 (`qwen4exp`) takes images through its `qwen3vl_merger` projector,
   on the CPU and on CUDA, also with experts kept in host memory; a projector
   named `mmproj-<model>.gguf` next to the model is found on its own.
