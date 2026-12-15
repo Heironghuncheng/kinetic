@@ -224,6 +224,7 @@ impl TieredKv {
             keep,
             words,
             before,
+            first,
         };
         let unions = self.unions(gpu, &masks, &parts)?;
         self.settle()?;
@@ -256,7 +257,7 @@ impl TieredKv {
     }
 
     /// The blocks before the batch's own that any query of each of
-    /// `parts` keeps.
+    /// `parts` keeps, as masks of `masks.before` words.
     fn unions(
         &mut self,
         gpu: &Gpu,
@@ -287,8 +288,18 @@ impl TieredKv {
         }
         gpu.stream.synchronize()?;
         let host = self.union_host.as_slice();
+        let tail = match masks.first % 32 {
+            0 => u32::MAX,
+            bits => (1 << bits) - 1,
+        };
         Ok((0..parts.len())
-            .map(|i| host[i * before..(i + 1) * before].to_vec())
+            .map(|i| {
+                let mut bits = host[i * before..(i + 1) * before].to_vec();
+                if let Some(last) = bits.last_mut() {
+                    *last &= tail;
+                }
+                bits
+            })
             .collect())
     }
 
@@ -598,11 +609,12 @@ impl TieredKv {
 }
 
 /// The masks of a batch: `words` words per token in `keep`, of which the
-/// first `before` cover the blocks before the batch's own.
+/// first `before` cover the `first` blocks before the batch's own.
 struct Masks<'a> {
     keep: &'a DeviceBuffer<u32>,
     words: usize,
     before: usize,
+    first: usize,
 }
 
 /// Blocks set in a mask.
