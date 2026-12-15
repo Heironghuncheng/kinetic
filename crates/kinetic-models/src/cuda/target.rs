@@ -1,5 +1,5 @@
 use super::{CudaModel, CudaMtpState, CudaState};
-use crate::speculative::{Predictor, Target};
+use crate::speculative::{ExpertUse, Predictor, Target};
 
 fn device<T>(r: kinetic_cuda::Result<T>) -> T {
     r.unwrap_or_else(|e| panic!("CUDA: {e}"))
@@ -35,6 +35,13 @@ impl Target for CudaModel<'_> {
 
     fn greedy(&self, scores: &Vec<u32>, row: usize) -> u32 {
         scores[row]
+    }
+
+    fn expert_use(&self) -> Option<ExpertUse> {
+        self.stats().map(|s| ExpertUse {
+            used: s.used,
+            missed: s.host_experts + s.loaded,
+        })
     }
 
     fn checkpoint(&self, state: &mut CudaState) {

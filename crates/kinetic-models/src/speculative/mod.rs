@@ -46,6 +46,7 @@ mod policy;
 mod reach;
 mod sampler;
 mod session;
+mod tally;
 mod target;
 #[cfg(test)]
 mod tests;
@@ -63,7 +64,8 @@ pub use policy::{Greedy, Policy};
 pub use reach::Reach;
 pub use sampler::{Judgement, Sampler, Sampling, FARTHEST};
 pub use session::SessionIndex;
-pub use target::Target;
+pub use tally::Tally;
+pub use target::{ExpertUse, Target};
 
 /// A source of draft tokens for target model `M`.
 pub trait Drafter<M: Target> {
@@ -127,6 +129,7 @@ pub struct Decoder<D> {
     /// cut to the length that pays most for them.
     pub costs: Costs,
     pub reach: Reach,
+    pub tally: Tally,
     draft_len: usize,
     /// Whether the last draft verified was accepted whole.
     whole: bool,
@@ -160,6 +163,7 @@ impl<D> Decoder<D> {
             row_cost: ROW_COST,
             costs: Costs::default(),
             reach: Reach::default(),
+            tally: Tally::default(),
             draft_len: 8,
             whole: false,
             pause: 0,
@@ -251,14 +255,17 @@ impl<D> Decoder<D> {
             .min(limit.saturating_sub(1));
         let mut draft = if stop(next) || len == 0 || self.paused_for > 0 || !self.asks(len) {
             self.paused_for = self.paused_for.saturating_sub(1);
+            self.tally.unasked += 1;
             Draft::default()
         } else {
             let asked = Instant::now();
             let draft = self.drafter.propose_tree(model, context, len);
             self.costs.record_drafting(asked.elapsed());
+            self.tally.empty += usize::from(draft.is_empty());
             draft
         };
         let start = Instant::now();
+        let proposed = draft.len();
         draft.truncate(len);
         if !self.tree_pays(&draft) {
             draft.keep_chain();
@@ -268,6 +275,8 @@ impl<D> Decoder<D> {
             let chances = self.reach.chances(draft.len(), self.whole);
             draft.truncate(self.costs.best_len(&chances));
         }
+        self.tally.proposed += proposed;
+        self.tally.steps += 1;
         self.verify(model, policy, state, context, draft, stop, Some(start))
     }
 
@@ -323,6 +332,7 @@ impl<D> Decoder<D> {
             }
             if let Some(start) = started {
                 self.costs.record(1, start.elapsed());
+                self.tally.tokens += 1;
             }
             return Step {
                 tokens: 1,
@@ -373,6 +383,9 @@ impl<D> Decoder<D> {
         if let Some(start) = started {
             self.tune_draft_len(path.len() - 1, draft.depth());
             self.costs.record(tokens.len(), start.elapsed());
+            self.tally.tokens += path.len();
+            self.tally.verified += tokens.len() - 1;
+            self.tally.accepted += path.len() - 1;
         }
         self.next = drawn;
         Step {

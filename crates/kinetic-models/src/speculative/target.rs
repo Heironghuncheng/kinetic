@@ -80,6 +80,13 @@ pub trait Target {
     /// The greedy token after row `row` of `scores`.
     fn greedy(&self, scores: &Self::Scores, row: usize) -> u32;
 
+    /// What the runs so far did with routed experts that live partly off
+    /// the device the passes run on; `None` for a model without such
+    /// experts. Read around a step, it tells what the step missed.
+    fn expert_use(&self) -> Option<ExpertUse> {
+        None
+    }
+
     /// See [`Model::checkpoint`].
     fn checkpoint(&self, state: &mut Self::State);
 
@@ -95,6 +102,15 @@ pub trait Target {
         );
         self.rollback(state, rows.len());
     }
+}
+
+/// Counts over every pass so far: experts the layers picked, each once a
+/// pass, and those of them that were not on the device, which ran on the
+/// host or were copied over for the pass.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct ExpertUse {
+    pub used: u64,
+    pub missed: u64,
 }
 
 impl Target for Model<'_> {

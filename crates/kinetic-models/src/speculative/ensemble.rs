@@ -1,7 +1,18 @@
+use std::time::{Duration, Instant};
+
 use super::{Draft, Drafter, Target};
 
-/// How fast a source's score follows its latest drafts.
+/// How fast a source's score and cost follow its latest drafts.
 const RATE: f32 = 0.2;
+
+/// A source is dear when a draft of it takes this many times as long as
+/// the sources asked before it together, and at least [`DEAR_FLOOR`].
+const DEAR: f32 = 4.0;
+const DEAR_FLOOR: Duration = Duration::from_micros(200);
+
+/// Steps a dear source is left out for at most before it is asked again,
+/// so that its score keeps up with what it would now draft.
+const MOST_SKIPPED: usize = 16;
 
 /// Drafts with several drafters at once, so new and repeated text both get
 /// the drafter that suits them.
@@ -13,6 +24,11 @@ const RATE: f32 = 0.2;
 /// the running mean of how many leading tokens of its drafts came true,
 /// measured against the tokens produced whether or not its branch was
 /// verified, so no source needs to be tried to be judged.
+///
+/// Sources are asked cheapest first, by how long their drafts take. A dear
+/// source is left out of a step when one asked before it drafted and is
+/// expected to get as far, so a costly drafter runs where only it has
+/// something to say.
 ///
 /// Each token's chance of acceptance is estimated from the best source
 /// through it: a mean run of `s` hits is what a per-token hit rate of
@@ -27,6 +43,10 @@ pub struct Ensemble<D> {
 struct Source<D> {
     drafter: D,
     score: f32,
+    /// Seconds a draft takes; `None` until one is timed.
+    cost: Option<f32>,
+    /// Steps in a row it was left out of.
+    skipped: usize,
     /// The latest draft and the context length it continues.
     last: Option<(usize, Vec<u32>)>,
 }
@@ -40,6 +60,8 @@ impl<D> Ensemble<D> {
                 .map(|drafter| Source {
                     drafter,
                     score: 1.0,
+                    cost: None,
+                    skipped: 0,
                     last: None,
                 })
                 .collect(),
@@ -49,6 +71,14 @@ impl<D> Ensemble<D> {
     /// Each source's score, in the order given to [`Ensemble::new`].
     pub fn scores(&self) -> Vec<f32> {
         self.sources.iter().map(|s| s.score).collect()
+    }
+
+    /// Source indices, cheapest first; untimed ones count as free.
+    fn by_cost(&self) -> Vec<usize> {
+        let mut order: Vec<usize> = (0..self.sources.len()).collect();
+        let cost = |i: usize| self.sources[i].cost.unwrap_or(0.0);
+        order.sort_by(|&a, &b| cost(a).total_cmp(&cost(b)));
+        order
     }
 }
 
@@ -66,7 +96,6 @@ impl<M: Target, D: Drafter<M>> Drafter<M> for Ensemble<D> {
     }
 
     fn propose_tree(&mut self, model: &M, context: &[u32], limit: usize) -> Draft {
-        let mut branches = Vec::with_capacity(self.sources.len());
         for s in &mut self.sources {
             if let Some((at, draft)) = s.last.take() {
                 let hits = draft
@@ -76,12 +105,31 @@ impl<M: Target, D: Drafter<M>> Drafter<M> for Ensemble<D> {
                     .count();
                 s.score += RATE * (hits as f32 - s.score);
             }
+        }
+        let mut branches = vec![None; self.sources.len()];
+        let (mut spent, mut best) = (0.0, None::<f32>);
+        for i in self.by_cost() {
+            let s = &mut self.sources[i];
+            let dear = s
+                .cost
+                .is_some_and(|c| c > DEAR_FLOOR.as_secs_f32().max(DEAR * spent));
+            if dear && best.is_some_and(|b| b >= s.score) && s.skipped < MOST_SKIPPED {
+                s.skipped += 1;
+                continue;
+            }
+            s.skipped = 0;
+            let asked = Instant::now();
             let draft = s.drafter.propose(model, context, limit);
+            let took = asked.elapsed().as_secs_f32();
+            s.cost = Some(s.cost.map_or(took, |c| c + RATE * (took - c)));
+            spent += took;
             if !draft.is_empty() {
-                branches.push((draft.clone(), s.score));
+                best = Some(best.map_or(s.score, |b| b.max(s.score)));
+                branches[i] = Some((draft.clone(), s.score));
                 s.last = Some((context.len(), draft));
             }
         }
+        let branches: Vec<_> = branches.into_iter().flatten().collect();
         merge(&branches)
     }
 
