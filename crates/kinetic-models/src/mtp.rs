@@ -159,6 +159,7 @@ impl Model<'_> {
             &mut wide,
             state.len,
             None,
+            None,
             &mut state.cache,
         );
         state.len += n;

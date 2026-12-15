@@ -13,6 +13,7 @@ use std::cell::Cell;
 
 use kinetic_gguf::{TensorType, Value};
 use kinetic_models::cuda::{CudaModel, CudaRunner, Placement};
+use kinetic_models::Input;
 
 use inkling_tiny::{write, Memory, Tensor};
 
@@ -294,6 +295,7 @@ fn qwen4_on_cuda_matches_the_cpu_and_changes_no_bit() {
     );
     logits_match_the_cpu(&gpu, &model);
     greedy_tokens_match_the_cpu(&gpu, &model);
+    images_match_the_cpu(&gpu, &model);
     exactness(&gpu, &model);
     drafts_change_no_token(&gpu, &model);
     drop(gpu);
@@ -315,6 +317,7 @@ fn qwen4_on_cuda_matches_the_cpu_and_changes_no_bit() {
         3
     );
     logits_match_the_cpu(&gpu, &model);
+    images_match_the_cpu(&gpu, &model);
     exactness(&gpu, &model);
     drafts_change_no_token(&gpu, &model);
     let stats = gpu.stats().unwrap();
@@ -376,6 +379,52 @@ fn logits_match_the_cpu(gpu: &CudaModel, model: &kinetic_models::Model) {
     let scale = want.iter().fold(0.0f32, |m, w| m.max(w.abs()));
     eprintln!("largest logit difference from the CPU per token: {rows:?} (logits up to {scale})");
     assert!(rows[0] <= 2e-3 * scale.max(1.0), "first token: {rows:?}");
+    assert!(
+        worst <= 0.03 * scale.max(1.0),
+        "{worst} against logits up to {scale}"
+    );
+}
+
+/// A prompt with an image of 4x3 rows between text, then single steps,
+/// gives the CPU's logits within the rounding [`logits_match_the_cpu`]
+/// allows: the image's grid positions reach attention and the indexer, its
+/// rows the n-gram input as the image token, on any expert placement.
+fn images_match_the_cpu(gpu: &CudaModel, model: &kinetic_models::Model) {
+    let (w, h) = (4, 3);
+    let mut seed = 7u32;
+    let rows: Vec<f32> = (0..w * h * D as usize)
+        .map(|_| {
+            seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+            ((seed >> 8) as f32 / (1 << 24) as f32 - 0.5) * 0.1
+        })
+        .collect();
+    let inputs = [
+        Input::Tokens(&PROMPT[..4]),
+        Input::Image {
+            rows: &rows,
+            width: w,
+            height: h,
+        },
+        Input::Tokens(&PROMPT[4..]),
+    ];
+    let mut cpu = model.new_state();
+    model.run_inputs(&mut cpu, &inputs, false);
+    let mut dev = gpu.new_state().unwrap();
+    gpu.run_inputs(&mut dev, &inputs).unwrap();
+    let (mut want, mut got) = (Vec::new(), Vec::new());
+    for &t in &NEXT {
+        want.extend(model.run(&mut cpu, &[t], true).logits);
+        got.extend(gpu.run(&mut dev, &[t], true).unwrap().logits);
+    }
+    let worst = got
+        .iter()
+        .zip(&want)
+        .map(|(g, w)| (g - w).abs())
+        .fold(0.0, f32::max);
+    let scale = want.iter().fold(0.0f32, |m, w| m.max(w.abs()));
+    eprintln!(
+        "largest logit difference from the CPU after an image: {worst} (logits up to {scale})"
+    );
     assert!(
         worst <= 0.03 * scale.max(1.0),
         "{worst} against logits up to {scale}"

@@ -7,9 +7,9 @@ use crate::Input;
 
 impl CudaModel<'_> {
     /// Whether [`CudaModel::run_inputs`] takes images, which it does when
-    /// every layer runs on the device.
+    /// every layer runs on the device; routed experts may live off it.
     pub fn takes_images(&self) -> bool {
-        self.front == 0 && !self.routes_on_host()
+        self.front == 0
     }
 
     /// Runs `inputs` in order as [`Model::run_inputs`](crate::Model::run_inputs)
@@ -89,11 +89,14 @@ impl CudaModel<'_> {
         chunk: usize,
     ) -> kinetic_cuda::Result<()> {
         let stream = &self.gpu.stream;
+        let token = self.host.image_token;
         for (rows, grid) in rows.chunks(chunk * self.n_embd).zip(grid.chunks(chunk)) {
             let work = &mut state.work;
             match self.host.grid_rope {
-                true => work.batch.set_grid(state.pos, grid, stream)?,
-                false => work.batch.set(state.pos, &vec![0; grid.len()], stream)?,
+                true => work.batch.set_grid(state.pos, token, grid, stream)?,
+                false => work
+                    .batch
+                    .set(state.pos, &vec![token; grid.len()], stream)?,
             }
             work.scratch.x.copy_range_from(0, rows)?;
             self.queue_layers(work, Flow::Commit)?;

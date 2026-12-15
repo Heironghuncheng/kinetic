@@ -67,13 +67,19 @@ impl Batch {
     }
 
     /// Queues the upload of embedding rows at position `pos` on, each with
-    /// its (time, row, column) rotary position, on `stream`. Needs
-    /// [`Batch::use_grid`].
-    pub fn set_grid(&mut self, pos: usize, grid: &[[u32; 3]], stream: &Stream) -> Result<()> {
+    /// its (time, row, column) rotary position and standing for `token`, on
+    /// `stream`. Needs [`Batch::use_grid`].
+    pub fn set_grid(
+        &mut self,
+        pos: usize,
+        token: u32,
+        grid: &[[u32; 3]],
+        stream: &Stream,
+    ) -> Result<()> {
         if self.grid_shift.is_none() {
             return Err(Error::Shape("grid positions in a plain batch".into()));
         }
-        let ids = vec![0; grid.len()];
+        let ids = vec![token; grid.len()];
         self.fill(pos, &ids, grid.iter().copied(), stream)
     }
 

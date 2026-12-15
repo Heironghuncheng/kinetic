@@ -60,9 +60,11 @@ impl IndexShape {
 }
 
 /// The index keys of a sequence: every position's as projected, or only
-/// the latest in a ring, and each complete block's pooled.
+/// the latest in a ring, with every position's (time, row, column) rotary
+/// position, and each complete block's pooled.
 pub struct IndexKeys {
     keys: DeviceBuffer<f32>,
+    positions: DeviceBuffer<u32>,
     pooled: DeviceBuffer<f32>,
     capacity: usize,
     /// Positions `keys` holds as a ring; 0 for all of them.
@@ -94,6 +96,7 @@ impl IndexKeys {
         let held = if ring == 0 { capacity } else { ring };
         Ok(IndexKeys {
             keys: DeviceBuffer::new(ctx, held * shape.dim)?,
+            positions: DeviceBuffer::new(ctx, 3 * capacity.max(1))?,
             pooled: DeviceBuffer::new(ctx, shape.blocks(capacity).max(1) * shape.dim)?,
             capacity,
             ring,
@@ -159,7 +162,7 @@ impl IndexKeys {
     }
 
     pub fn size_bytes(&self) -> usize {
-        4 * (self.keys.len() + self.pooled.len())
+        4 * (self.keys.len() + self.positions.len() + self.pooled.len())
     }
 
     /// Positions the ring of projected keys holds, 0 when it holds all.
@@ -179,10 +182,19 @@ impl IndexKeys {
         Ok(out)
     }
 
-    /// Writes projected keys from [`IndexKeys::save`] at position 0 on; the
-    /// pooled keys come from [`Kernels::index_pool_all`].
+    /// Writes projected keys from [`IndexKeys::save`] at position 0 on, each
+    /// turning by its position; the pooled keys come from
+    /// [`Kernels::index_pool_all`].
     pub fn load(&mut self, keys: &[f32]) -> Result<()> {
+        self.plain_positions(keys.len() / self.dim)?;
         self.keys.copy_range_from(0, keys)
+    }
+
+    /// Gives positions `0..len` the rotary positions of text, the same on
+    /// every axis.
+    pub fn plain_positions(&mut self, len: usize) -> Result<()> {
+        let positions: Vec<u32> = (0..len as u32).flat_map(|p| [p; 3]).collect();
+        self.positions.copy_range_from(0, &positions)
     }
 }
 
@@ -211,6 +223,8 @@ struct IndexArgs {
     pooled: u64,
     scores: u64,
     keep: u64,
+    grid: u64,
+    positions: u64,
     heads: u32,
     dim: u32,
     rope_dims: u32,
@@ -274,6 +288,8 @@ impl Kernels {
             pooled: keys.pooled.device_ptr(),
             scores: io.scores.device_ptr(),
             keep: io.keep.device_ptr(),
+            grid: batch.grid_ptr(),
+            positions: keys.positions.device_ptr(),
             heads: shape.heads as u32,
             dim: shape.dim as u32,
             rope_dims: shape.rope_dims as u32,
@@ -296,9 +312,10 @@ impl Kernels {
         };
         let dim = shape.dim as u32;
         // SAFETY: the kernels take `IndexArgs`. Every buffer holds what `n`
-        // tokens touch, as checked: keys and pooled keys up to the batch's
-        // last position, scores of MAX_BATCH tokens per launch and masks of
-        // `words` per token.
+        // tokens touch, as checked: keys, their positions and pooled keys up
+        // to the batch's last position, scores of MAX_BATCH tokens per launch
+        // and masks of `words` per token; grid positions, when the batch has
+        // them, follow its ids.
         unsafe {
             launch_struct(
                 &self.index_prepare,
@@ -360,6 +377,8 @@ impl Kernels {
             pooled: keys.pooled.device_ptr(),
             scores: 0,
             keep: 0,
+            grid: 0,
+            positions: keys.positions.device_ptr(),
             heads: shape.heads as u32,
             dim: shape.dim as u32,
             rope_dims: shape.rope_dims as u32,
@@ -389,8 +408,8 @@ impl Kernels {
             shared_bytes: 0,
         };
         // SAFETY: matches `index_pool(IndexArgs)`; it reads the keys of the
-        // blocks the positions complete, all held as checked, and writes
-        // their pooled keys below the capacity.
+        // blocks the positions complete, all held as checked, and their
+        // positions, and writes their pooled keys below the capacity.
         unsafe { launch_struct(&self.index_pool, config, stream, &args) }
     }
 }

@@ -313,8 +313,8 @@ impl TieredKv {
         }
         let mid = queries.start + queries.len() / 2;
         let halves = [queries.start..mid, mid..queries.end];
-        let [low, high] = <[Vec<u32>; 2]>::try_from(self.unions(gpu, masks, &halves)?)
-            .expect("two halves");
+        let [low, high] =
+            <[Vec<u32>; 2]>::try_from(self.unions(gpu, masks, &halves)?).expect("two halves");
         let [a, b] = halves;
         self.fit(gpu, masks, a, low, room, pieces)?;
         self.fit(gpu, masks, b, high, room, pieces)

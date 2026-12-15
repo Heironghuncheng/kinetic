@@ -48,7 +48,7 @@ impl Rope {
     /// [`Rope::angles`] for a token at (time, row, column) `pos`, under the
     /// interleaved multimodal rotary of Qwen3-VL and Qwen3.5: pair `i` turns
     /// by `pos[i % 3]`.
-    fn grid_angles(&self, pos: [usize; 3]) -> Vec<(f32, f32)> {
+    pub(crate) fn grid_angles(&self, pos: [usize; 3]) -> Vec<(f32, f32)> {
         (0..self.dims / 2)
             .map(|i| {
                 let factor = self.factors.as_ref().map_or(1.0, |f| f[i]);
@@ -162,6 +162,11 @@ impl KvCache {
     /// Starts recording changes so [`KvCache::rollback`] can undo them.
     pub fn checkpoint(&mut self) {
         self.journal = Some(Vec::new());
+    }
+
+    /// Rows stored since the checkpoint, if one is open.
+    pub(super) fn since_checkpoint(&self) -> usize {
+        self.journal.as_ref().map_or(0, Vec::len)
     }
 
     /// Keeps `rows`, an increasing path through the rows stored since the

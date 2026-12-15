@@ -30,6 +30,9 @@ pub struct SparseAttention<'a> {
 pub struct SparseState {
     pub(super) kv: KvCache,
     pub(super) keys: KvCache,
+    /// The (time, row, column) rotary position of every stored position;
+    /// one missing, as from a restored copy, turns by its index.
+    pub(super) grid: Vec<[usize; 3]>,
 }
 
 impl SparseState {
@@ -39,8 +42,23 @@ impl SparseState {
     }
 
     pub(super) fn rollback(&mut self, rows: &[usize]) {
+        let mark = self.grid.len().saturating_sub(self.keys.since_checkpoint());
         self.kv.rollback(rows, None);
         self.keys.rollback(rows, None);
+        let kept: Vec<[usize; 3]> = rows
+            .iter()
+            .filter_map(|&r| self.grid.get(mark + r).copied())
+            .collect();
+        self.grid.truncate(mark);
+        self.grid.extend(kept);
+    }
+
+    fn rotary(&self, s: usize) -> [usize; 3] {
+        self.grid.get(s).copied().unwrap_or([s; 3])
+    }
+
+    fn stored(&self, dim: usize) -> usize {
+        self.keys.k.len() / dim
     }
 }
 
@@ -78,15 +96,18 @@ impl Keep {
 }
 
 impl SparseAttention<'_> {
+    /// Runs a batch from position `pos0`; with `grid`, token `t` turns by
+    /// the (time, row, column) position `grid[t]` instead.
     pub fn forward(
         &self,
         h: &[f32],
         pos0: usize,
+        grid: Option<&[[usize; 3]]>,
         tree: Option<&Tree>,
         state: &mut SparseState,
     ) -> Vec<f32> {
         let n = h.len() / self.q.cols;
-        let mixed = self.mix(self.project(h), n, pos0, tree, state);
+        let mixed = self.mix(self.project(h), n, pos0, grid, tree, state);
         output(&self.attention.o, &mixed)
     }
 
@@ -101,7 +122,7 @@ impl SparseAttention<'_> {
                 let super::MixerState::Sparse(s) = &mut *part.state else {
                     unreachable!("state does not belong to this mixer")
                 };
-                self.mix(p, n, part.pos0, None, s)
+                self.mix(p, n, part.pos0, None, None, s)
             },
         )
     }
@@ -122,53 +143,65 @@ impl SparseAttention<'_> {
         mut p: Vec<Vec<f32>>,
         n: usize,
         pos0: usize,
+        grid: Option<&[[usize; 3]]>,
         tree: Option<&Tree>,
         state: &mut SparseState,
     ) -> Vec<f32> {
         let raw = p.pop().expect("index keys");
         let iq = p.pop().expect("index queries");
-        let keep = self.select(&iq, &raw, n, pos0, tree, &state.keys);
+        let depth = |t: usize| tree.map_or(t, |tree| tree.depth(t));
+        let rotary: Vec<[usize; 3]> = match grid {
+            Some(grid) => grid.to_vec(),
+            None => (0..n).map(|t| [pos0 + depth(t); 3]).collect(),
+        };
+        let keep = self.select(&iq, &raw, &rotary, tree, state);
         let out = self
             .attention
-            .mix_keeping(p, n, pos0, None, tree, &mut state.kv, Some(&keep));
-        let depth = |t: usize| tree.map_or(t, |tree| tree.depth(t));
+            .mix_keeping(p, n, pos0, grid, tree, &mut state.kv, Some(&keep));
+        let before = state.stored(self.head_dim);
+        let missing = (state.grid.len()..before).map(|s| [s; 3]);
+        state.grid.extend(missing.chain(rotary));
         for (t, k) in raw.chunks_exact(self.head_dim).enumerate() {
             state.keys.store(None, pos0 + depth(t), k, &[]);
         }
         out
     }
 
-    /// The blocks each batch token keeps, from its index queries `iq` and
-    /// the batch's index keys `raw`, with `stored` holding those before it.
+    /// The blocks each batch token keeps, from its index queries `iq`, the
+    /// batch's index keys `raw` and their rotary positions `rotary`, with
+    /// `state` holding those before it.
     fn select(
         &self,
         iq: &[f32],
         raw: &[f32],
-        n: usize,
-        pos0: usize,
+        rotary: &[[usize; 3]],
         tree: Option<&Tree>,
-        stored: &KvCache,
+        state: &SparseState,
     ) -> Keep {
         let dim = self.head_dim;
-        let before = stored.k.len() / dim;
+        let before = state.stored(dim);
         let path = |t: usize| tree.map_or_else(|| (0..=t).collect(), |tree| tree.path(t));
-        // a position's index key, given the batch rows on the path to it
+        // a position's index key and rotary position, given the batch rows
+        // on the path to it
         let key = |s: usize, path: &[usize]| match s.checked_sub(before) {
             Some(j) => &raw[path[j] * dim..][..dim],
-            None => &stored.k[s * dim..][..dim],
+            None => &state.keys.k[s * dim..][..dim],
         };
-        let position = |s: usize| pos0 + s - before;
-        let blocks = pool::map(n, |t| {
+        let position = |s: usize, path: &[usize]| match s.checked_sub(before) {
+            Some(j) => rotary[path[j]],
+            None => state.rotary(s),
+        };
+        let blocks = pool::map(rotary.len(), |t| {
             let path = path(t);
             let seen = (before + path.len()) / self.ratio;
             if seen <= self.top {
                 return None;
             }
             let mut q = iq[t * self.q.rows..][..self.q.rows].to_vec();
-            self.prepare(&mut q, position(before + path.len() - 1));
+            self.prepare(&mut q, rotary[t]);
             let scores: Vec<f32> = (0..seen)
                 .map(|b| {
-                    let pooled = self.pool(b, |s| key(s, &path), position);
+                    let pooled = self.pool(b, |s| key(s, &path), |s| position(s, &path));
                     q.chunks_exact(dim)
                         .map(|q| dot(q, &pooled).max(0.0))
                         .sum::<f32>()
@@ -189,7 +222,7 @@ impl SparseAttention<'_> {
         &self,
         b: usize,
         key: impl Fn(usize) -> &'k [f32],
-        position: impl Fn(usize) -> usize,
+        position: impl Fn(usize) -> [usize; 3],
     ) -> Vec<f32> {
         let first = b * self.ratio;
         let mut sum = vec![0.0; self.head_dim];
@@ -199,14 +232,14 @@ impl SparseAttention<'_> {
         let mut pooled: Vec<f32> = sum.iter().map(|v| v / self.ratio as f32).collect();
         rms_norm(&mut pooled, &self.k_norm, self.attention.eps);
         let rope = &self.attention.rope;
-        rope.rotate(&mut pooled, &rope.angles(position(first)));
+        rope.rotate(&mut pooled, &rope.grid_angles(position(first)));
         pooled
     }
 
     /// Normalizes and rotates one token's index query heads.
-    fn prepare(&self, q: &mut [f32], pos: usize) {
+    fn prepare(&self, q: &mut [f32], pos: [usize; 3]) {
         let rope = &self.attention.rope;
-        let angles = rope.angles(pos);
+        let angles = rope.grid_angles(pos);
         for head in q.chunks_exact_mut(self.head_dim) {
             rms_norm(head, &self.q_norm, self.attention.eps);
             rope.rotate(head, &angles);

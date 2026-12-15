@@ -237,6 +237,7 @@ impl CudaSparse {
             }
             SparseKv::Tiered(t) => {
                 t.load(pos, k, v, keys)?;
+                state.keys.plain_positions(pos)?;
                 let ring = state.keys.ring().max(self.shape.ratio);
                 for from in (0..pos).step_by(ring) {
                     let to = (from + ring).min(pos);
