@@ -249,7 +249,7 @@ fn merges_apply_by_rank_then_position() {
 }
 
 #[test]
-fn whole_piece_tokens_skip_merges_for_lfm2() {
+fn whole_piece_tokens_skip_merges_for_lfm2_and_qwen4() {
     let build = |pre| {
         Builder::new(pre)
             .token(&byte_level("xyz"), 1)
@@ -257,6 +257,7 @@ fn whole_piece_tokens_skip_merges_for_lfm2() {
             .build()
     };
     assert_eq!(build("lfm2").encode("xyz", false), [256]);
+    assert_eq!(build("qwen4").encode("xyz", false), [256]);
     assert_eq!(
         build("qwen35").encode("xyz", false),
         [byte(b'x'), byte(b'y'), byte(b'z')]
@@ -661,6 +662,7 @@ fn random_text_never_panics_and_byte_level_round_trips() {
             .build()
     };
     let exact: Vec<Tokenizer> = [
+        "qwen4",
         "qwen35",
         "qwen2",
         "gpt-2",

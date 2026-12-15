@@ -861,3 +861,25 @@ extern "C" __global__ void moe_combine(CombineParams p) {
     }
     p.out[at] = v;
 }
+
+struct GluParams {
+    // Overwritten with the result.
+    float* gate;
+    const float* up;
+    unsigned n;
+    unsigned situ;
+    float beta;
+    float linear;
+};
+
+// What a gated product gives, from its two products run apart: experts
+// whose gate and up matrices differ in type.
+extern "C" __global__ void moe_glu(GluParams p) {
+    const unsigned i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= p.n) return;
+    MoeParams m{};
+    m.situ = p.situ;
+    m.beta = p.beta;
+    m.linear = p.linear;
+    p.gate[i] = moe_glu(m, p.gate[i], p.up[i]);
+}

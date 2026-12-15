@@ -271,7 +271,46 @@ struct CombineParams {
     d: u32,
 }
 
+#[repr(C)]
+struct GluParams {
+    gate: u64,
+    up: u64,
+    n: u32,
+    situ: u32,
+    beta: f32,
+    linear: f32,
+}
+
 impl Kernels {
+    /// Queues `gate[i] = silu(gate[i]) * up[i]` over the first `n` values,
+    /// or SITU with the betas of `situ`: what a gated [`ExpertProduct`]
+    /// gives, to the bit, from the two products run apart.
+    pub fn moe_glu(
+        &self,
+        gate: &mut DeviceBuffer<f32>,
+        up: &DeviceBuffer<f32>,
+        n: usize,
+        situ: Option<(f32, f32)>,
+        stream: &Stream,
+    ) -> Result<()> {
+        gate.check_holds(n, "gate products")?;
+        up.check_holds(n, "up products")?;
+        if n == 0 {
+            return Ok(());
+        }
+        let params = GluParams {
+            gate: gate.device_ptr(),
+            up: up.device_ptr(),
+            n: n as u32,
+            situ: u32::from(situ.is_some()),
+            beta: situ.map_or(0.0, |s| s.0),
+            linear: situ.map_or(0.0, |s| s.1),
+        };
+        let config = LaunchConfig::linear((n as u32).div_ceil(256), 256);
+        // SAFETY: matches `GluParams`; sizes were checked above.
+        unsafe { launch_struct(&self.moe_glu, config, stream, &params) }
+    }
+
     /// Whether products with experts of type `ty` can take wide groups:
     /// the type has a tensor-core form and the device tensor cores. Their
     /// outputs have the same bits as those of narrow groups.

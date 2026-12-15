@@ -310,6 +310,7 @@ fn routed_experts_match_the_host() {
         picks: 2,
         n_ff: ff,
         scores: e.score_rows(),
+        apart: false,
     };
     let mut work = ExpertWork::new(&g, &dims).unwrap();
     let mut input = GemvInput::batch(&g.ctx, D, 16).unwrap();

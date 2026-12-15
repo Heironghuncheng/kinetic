@@ -18,6 +18,7 @@ mod loader;
 pub mod lora;
 pub mod memory;
 mod model;
+mod mtp;
 #[cfg(any(feature = "cuda", feature = "vulkan"))]
 // Vulkan reads less of the bookkeeping than CUDA does.
 #[cfg_attr(not(feature = "cuda"), allow(dead_code))]
@@ -35,13 +36,16 @@ use kinetic_gguf::TensorSource;
 pub use arch::dspark::{Dspark, DsparkState};
 pub use arch::rope::{RopeScaling, ScalingKind};
 use arch::{Basics, Body, Stack};
+#[cfg(feature = "trace")]
+pub use blocks::trace;
 pub use convoy::Seat;
 pub use embed::{Embedder, Pooling};
 use folds::Folds;
 pub use input::Input;
 use loader::Loader;
 use model::Layer;
-pub use model::{Forward, Model, MtpState, State};
+pub use model::{Forward, Model, State};
+pub use mtp::MtpState;
 
 #[derive(Debug)]
 pub struct LoadError(pub String);
@@ -127,6 +131,7 @@ pub(crate) fn build<'a>(
         mut mtp,
         per_layer,
         network,
+        streams,
     } = build_layers(&l, &basics)?;
     l.refuse_weight_scales()?;
 
@@ -163,7 +168,11 @@ pub(crate) fn build<'a>(
     if let Some(f) = &folds {
         f.finish()?;
     }
-    let mut output_norm = l.vector(family.output_norm, d)?;
+    // the last mix of a model's streams is its output norm
+    let mut output_norm = match streams {
+        Some(_) => Vec::new(),
+        None => l.vector(family.output_norm, d)?,
+    };
     // scaling the final norm's weights divides the logits through the
     // linear output head
     if family.logit_scale {
@@ -190,6 +199,7 @@ pub(crate) fn build<'a>(
         per_layer,
         mtp,
         network,
+        streams,
         grid_rope: file.header().arch_key("rope.dimension_sections").is_some(),
         taps: Vec::new(),
         shortlist: Default::default(),

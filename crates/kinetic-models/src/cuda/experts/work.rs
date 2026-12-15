@@ -13,6 +13,8 @@ pub(in crate::cuda) struct ExpertDims {
     pub n_ff: usize,
     /// Most scores per token, see [`super::CudaExperts::score_rows`].
     pub scores: usize,
+    /// Whether some layer runs its gate and up products apart.
+    pub apart: bool,
 }
 
 /// A state's buffers for running routed experts, on the device and pinned
@@ -23,9 +25,15 @@ pub(in crate::cuda) struct ExpertWork {
     pub chunk_gates: DeviceBuffer<f32>,
     pub hq: DeviceBuffer<i8>,
     pub hd: DeviceBuffer<f32>,
+    /// The input quantized for up matrices that read it otherwise than
+    /// their gate matrices.
+    pub upq: DeviceBuffer<i8>,
+    pub upd: DeviceBuffer<f32>,
     pub groups: DeviceBuffer<u32>,
     pub inputs: DeviceBuffer<u32>,
     pub act: DeviceBuffer<f32>,
+    /// The up products of experts that run them apart from the gate's.
+    pub up: DeviceBuffer<f32>,
     pub actq: DeviceBuffer<i8>,
     pub actd: DeviceBuffer<f32>,
     /// Device outputs, then host outputs, one row per assignment.
@@ -65,6 +73,7 @@ impl ExpertWork {
             picks,
             n_ff,
             scores,
+            apart,
         } = *dims;
         let assigned = rows * picks;
         let f32s = |len: usize| DeviceBuffer::<f32>::new(ctx, len.max(1));
@@ -77,9 +86,12 @@ impl ExpertWork {
             chunk_gates: f32s(MAX_BATCH * scores)?,
             hq: i8s(rows * d)?,
             hd: scales(rows * d)?,
+            upq: i8s(if apart { rows * d } else { 0 })?,
+            upd: scales(if apart { rows * d } else { 0 })?,
             groups: u32s(4 * assigned)?,
             inputs: u32s(assigned)?,
             act: f32s(assigned * n_ff)?,
+            up: f32s(if apart { assigned * n_ff } else { 0 })?,
             actq: i8s(assigned * n_ff)?,
             actd: scales(assigned * n_ff)?,
             out: f32s(assigned * d)?,
@@ -101,7 +113,9 @@ impl ExpertWork {
             &self.gates,
             &self.chunk_gates,
             &self.hd,
+            &self.upd,
             &self.act,
+            &self.up,
             &self.actd,
             &self.out,
             &self.weights,
@@ -110,6 +124,7 @@ impl ExpertWork {
         4 * f32s.iter().map(|b| b.len()).sum::<usize>()
             + 4 * u32s.iter().map(|b| b.len()).sum::<usize>()
             + self.hq.len()
+            + self.upq.len()
             + self.actq.len()
     }
 

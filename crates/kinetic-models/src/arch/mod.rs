@@ -16,20 +16,24 @@ mod mamba;
 mod moe;
 pub(crate) mod phi3;
 pub(crate) mod qwen35;
+pub(crate) mod qwen4;
 pub(crate) mod rope;
 pub(crate) mod transformer;
 
 use crate::arch::bert::Encoder;
 use crate::arch::inkling2::Network;
+use crate::blocks::Streams;
 use crate::folds::Folds;
 use crate::loader::Loader;
-use crate::model::{Layer, Mtp};
+use crate::model::Layer;
+use crate::mtp::Mtp;
 use crate::per_layer::PerLayer;
 use crate::LoadError;
 
 /// Every family Kinetic runs.
 pub(crate) const FAMILIES: &[Family] = &[
     qwen35::FAMILY,
+    qwen4::FAMILY,
     lfm3::FAMILY,
     lfm2::FAMILY,
     phi3::FAMILY,
@@ -99,13 +103,15 @@ pub(crate) struct Basics<'f> {
 }
 
 /// The layers a builder returns, the prediction block if the file has one,
-/// the per-layer token inputs if the model has them, and the network that
-/// runs the layers if they do not run one after another.
+/// the per-layer token inputs if the model has them, and the network or the
+/// streams that run the layers if they do not run one after another on one
+/// residual stream.
 pub(crate) struct Stack<'a> {
     pub layers: Vec<Layer<'a>>,
     pub mtp: Option<Mtp<'a>>,
     pub per_layer: Option<PerLayer<'a>>,
     pub network: Option<Network<'a>>,
+    pub streams: Option<Streams<'a>>,
 }
 
 impl<'a> From<Vec<Layer<'a>>> for Stack<'a> {
@@ -115,6 +121,7 @@ impl<'a> From<Vec<Layer<'a>>> for Stack<'a> {
             mtp: None,
             per_layer: None,
             network: None,
+            streams: None,
         }
     }
 }

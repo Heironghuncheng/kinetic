@@ -45,6 +45,8 @@ struct DeltaArgs {
     unsigned head_v_dim;
     float eps;
     float q_scale;
+    // The output gate is sigmoid(z) instead of silu(z).
+    unsigned sigmoid_gate;
 };
 
 __device__ __forceinline__ unsigned journal_stride(const DeltaArgs& a) {
@@ -143,12 +145,14 @@ extern "C" __global__ void __launch_bounds__(WARP * DELTA_WARPS) delta_rule(Delt
             make_float4(s[r][0], s[r][1], s[r][2], s[r][3]);
 }
 
-// grid (tokens, n_v_heads), block head_v_dim: gated[t] = rms_norm(out) * norm * silu(z).
+// grid (tokens, n_v_heads), block head_v_dim: gated[t] = rms_norm(out) * norm * silu(z), or
+// times sigmoid(z).
 extern "C" __global__ void delta_gated_norm(DeltaArgs a) {
     const size_t i = (static_cast<size_t>(blockIdx.x) * a.n_v_heads + blockIdx.y) * a.head_v_dim +
                      threadIdx.x;
     const float o = a.out[i];
     const float scale =
         1.0f / sqrtf(block_sum(o * o) / static_cast<float>(a.head_v_dim) + a.eps);
-    a.gated.put(i, o * (scale * a.norm[threadIdx.x]) * silu(a.z[i]));
+    const float gate = a.sigmoid_gate ? sigmoid(a.z[i]) : silu(a.z[i]);
+    a.gated.put(i, o * (scale * a.norm[threadIdx.x]) * gate);
 }

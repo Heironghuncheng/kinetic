@@ -28,3 +28,4 @@ qwen2 72eac5e26498cca6
 qwen3 e2272e0b9fc8d887
 qwen35 98aa1ef1b6118523
 qwen35moe 5162db7babc88441
+qwen4exp 1f7cf199b2a3d046

@@ -68,6 +68,11 @@ impl Reach {
     }
 
     /// Forgets drafts of a sequence that has ended.
+    /// Whether any draft has been judged.
+    pub fn judged(&self) -> bool {
+        self.chances.iter().any(|kind| !kind.is_empty())
+    }
+
     pub fn close(&mut self) {
         self.open.clear();
     }

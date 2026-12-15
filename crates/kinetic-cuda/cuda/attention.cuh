@@ -67,7 +67,19 @@ struct AttnArgs {
     const unsigned* grid;
     // RMS-normalizes each value head, without weights.
     unsigned v_norm;
+    // Per token, `keep_words` words of one bit per block of `keep_ratio`
+    // positions, set for the blocks it attends to; null attends to all.
+    const unsigned* keep;
+    unsigned keep_ratio;
+    unsigned keep_words;
 };
+
+// Whether token `t` of the launch attends to position `p`.
+__device__ __forceinline__ bool attn_kept(const AttnArgs& a, unsigned t, unsigned p) {
+    if (!a.keep) return true;
+    const unsigned b = p / a.keep_ratio;
+    return (a.keep[static_cast<size_t>(t) * a.keep_words + b / 32] >> (b % 32)) & 1u;
+}
 
 __device__ __forceinline__ unsigned attn_slot(const AttnArgs& a, unsigned pos) {
     return a.window ? pos % a.slots : pos;
@@ -290,6 +302,7 @@ __device__ __forceinline__ void attn_chunk_one(const AttnArgs& a, unsigned t, un
 #pragma unroll
         for (unsigned w = 0; w < S; ++w) {
             if (p0 + w >= hi) break;
+            if (!attn_kept(a, t, p0 + w)) continue;
 #pragma unroll
             for (unsigned g = 0; g < G; ++g) {
                 const float m_new = fmaxf(m[w][g], s[w][g]);
