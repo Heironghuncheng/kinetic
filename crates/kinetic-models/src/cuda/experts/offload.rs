@@ -93,6 +93,9 @@ pub(in crate::cuda) struct Offload<'m> {
     pub stats: Stats,
     /// Per layer and expert, how many batches picked it.
     pub(super) usage: Vec<u32>,
+    /// Per layer, the experts the last token of its latest batch picked,
+    /// as the host read them back to route.
+    pub latest: Vec<Vec<u32>>,
     /// The experts predicted for the layer about to run.
     pub(super) predicted: Vec<u32>,
     /// Experts to copy into a cache slot reserved for them, by layer, and
@@ -153,6 +156,7 @@ impl<'m> Offload<'m> {
         };
         let mut off = Offload {
             usage: vec![0; moes.len() * n_experts],
+            latest: vec![Vec::new(); moes.len()],
             cache: ExpertCache::new(&slots, pool_of, n_experts),
             moes,
             layouts,
@@ -223,6 +227,14 @@ impl<'m> Offload<'m> {
 
     pub fn n_experts(&self) -> usize {
         self.moes[0].n_experts()
+    }
+
+    /// Whether expert `e` of layer `l` is in the device cache, its copy
+    /// done.
+    pub fn on_device(&self, l: usize, e: usize) -> bool {
+        self.cache
+            .slot(l, e)
+            .is_some_and(|slot| !self.cache.is_pending(l, slot))
     }
 
     pub fn arena(&self, layer: usize) -> ExpertArena<'_> {

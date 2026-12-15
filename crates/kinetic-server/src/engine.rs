@@ -14,7 +14,7 @@ use kinetic_vision::VisionEncoder;
 use serde_json::{Map, Value};
 
 use crate::backend::{Backend, Job, PromptImage, Timings};
-use crate::console::{layout, Requests};
+use crate::console::{layout, Requests, Watch};
 use crate::hearing::{Hearing, AUDIO_PLACEHOLDERS};
 use crate::logprobs::TextLogprobs;
 use crate::metrics::{Live, Load, Slot, Stats};
@@ -175,6 +175,7 @@ pub struct Engine<'a> {
     receipts: Option<Receipts>,
     /// The layers and tensors and where the backend put them, when it says.
     layout: Option<Value>,
+    watch: Option<Arc<Watch>>,
     device: Option<String>,
     finished: Requests,
 }
@@ -224,6 +225,7 @@ impl<'a> Engine<'a> {
         }
 
         let layout = layout(gguf, |tensor| backend.place(tensor));
+        let watch = backend.watch();
         Ok(Engine {
             name: name.into(),
             tokenizer,
@@ -246,6 +248,7 @@ impl<'a> Engine<'a> {
             zero_wait: true,
             receipts: None,
             layout,
+            watch,
             device: None,
             finished: Requests::default(),
         })
@@ -266,6 +269,11 @@ impl<'a> Engine<'a> {
     /// backend says where it put them.
     pub(crate) fn layout(&self) -> Option<&Value> {
         self.layout.as_ref()
+    }
+
+    /// What the backend shows of its work, if it shows any.
+    pub(crate) fn watch(&self) -> Option<&Watch> {
+        self.watch.as_deref()
     }
 
     /// Current speeds and counts since start.

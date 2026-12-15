@@ -3,6 +3,7 @@
 
 mod layout;
 mod requests;
+mod watch;
 
 use std::io::Write;
 
@@ -10,6 +11,7 @@ use serde_json::{json, Map, Value};
 
 pub use layout::{layout, Place};
 pub use requests::Requests;
+pub use watch::{Seen, Step, Watch};
 
 use crate::api::ApiError;
 use crate::engine::Engine;
@@ -54,7 +56,13 @@ pub fn route(engine: &Engine, head: &Head, out: &mut impl Write) -> Option<Resul
                 message: "this backend does not say where it keeps the weights".into(),
             }),
         },
-        "/stats" => send_json(out, &stats(&engine.live(), engine.slots())),
+        "/stats" => {
+            let mut s = stats(&engine.live(), engine.slots());
+            if let Some(watch) = engine.watch() {
+                watch.seen().add_to(&mut s);
+            }
+            send_json(out, &s)
+        }
         "/requests" => send_json(out, &json!(engine.finished().newest_first())),
         _ => match rest.strip_prefix("/fonts/").and_then(font) {
             Some(bytes) => file(out, "font/woff2", bytes),
@@ -81,13 +89,16 @@ fn model(engine: &Engine) -> Option<Value> {
     let mut m = Map::new();
     m.insert("name".into(), engine.name().into());
     m.extend(layout.clone());
+    if let Some(watch) = engine.watch() {
+        watch.seen().place_experts(&mut m);
+    }
     m.insert("context".into(), engine.context_length().into());
     m.insert("device".into(), engine.device().into());
     Some(m.into())
 }
 
 /// What the engine measures now. Expert hits, the experts each layer
-/// picked and a step's time split are not measured here and are left out.
+/// picked and a step's time split come from the backend's [`Watch`].
 fn stats(live: &Live, (slots, busy): (usize, usize)) -> Value {
     let mut s = json!({
         "decode_tps": live.decode_tps,

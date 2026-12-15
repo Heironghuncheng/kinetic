@@ -64,6 +64,9 @@ the rules in [Versioning](https://veloresearch.github.io/kinetic/versioning.html
   their weights live, prompt and output speed, the last requests and a chat,
   with its data at `/console/model`, `/console/stats` and
   `/console/requests`.
+- The console on CUDA and Vulkan: where each layer's weights live, and on
+  CUDA which experts the cache holds now, the share of picks it had, the
+  experts the latest token picked and where a token's time goes.
 - `kinetic serve --open` opens the console in the default browser once the
   server is listening, and only at a desktop: not over SSH, on Linux without
   a display, or with output redirected.

@@ -12,6 +12,7 @@ use crate::backend::{Backend, Job, Timings};
 use crate::cpu::CpuBackend;
 use crate::drafter::{self, Source};
 use crate::sequence::{self, Run, Sequence, PREFILL_CHUNK};
+use crate::Place;
 
 /// Runs a model on a Vulkan GPU (AMD, Intel or NVIDIA) with the guarantees
 /// of [`CpuBackend`]: speculative decoding that changes no token, greedy or
@@ -298,6 +299,13 @@ impl Backend for VulkanBackend<'_> {
             sequence::generate(self, prompt, job, emit)
         } else {
             self.cpu.generate(prompt, job, emit)
+        }
+    }
+
+    fn place(&self, tensor: &str) -> Option<Place> {
+        match self.gpu.on_device(tensor) {
+            true => Some(Place::Gpu),
+            false => Some(Place::Ram),
         }
     }
 

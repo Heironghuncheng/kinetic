@@ -26,6 +26,7 @@ mod moe;
 mod mtp;
 mod network;
 mod offload;
+mod places;
 mod relative;
 mod rope;
 mod short_conv;
