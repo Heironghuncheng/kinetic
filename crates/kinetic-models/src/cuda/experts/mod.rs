@@ -205,6 +205,10 @@ impl CudaExperts {
         let (gating, weight_scale) = (moe.gating.clone(), moe.weight_scale);
         let size = group_size(&gpu.kernels, moe, n);
         let g = self.gates.rows();
+        let streams = n >= off.stream_from;
+        if !streams {
+            off.leave_ring(gpu)?;
+        }
         work.ready.record(stream)?;
         let waiting = Instant::now();
         off.wait(&work.ready)?;
@@ -220,7 +224,6 @@ impl CudaExperts {
                 ..p
             })
             .collect();
-        let streams = n >= off.stream_from;
         let place = off.route(l, &picks, streams, gpu)?;
         let base = if streams { off.ring.base() } else { 0 };
         let assigned = work.assign(&picks, &place, size, base, stream)?;

@@ -89,18 +89,19 @@ fn streamed_experts_change_no_bit() {
         apart: false,
     };
     let slot = super::form::layout(&moes[0]).bytes();
-    let run = |off: &mut Offload| -> Vec<Vec<f32>> {
+    let run_rows = |off: &mut Offload, n: usize| -> Vec<Vec<f32>> {
         let mut work = ExpertWork::new(&g, &dims).unwrap();
         let mut outputs = Vec::new();
         for (l, e) in layers.iter().enumerate() {
-            let mut y = DeviceBuffer::<f32>::new(&g.ctx, TOKENS * D).unwrap();
-            e.score(&g, &input, TOKENS, &mut work.gates).unwrap();
-            e.mix(l, &g, input.values(), &mut y, &mut work, off, TOKENS)
+            let mut y = DeviceBuffer::<f32>::new(&g.ctx, n * D).unwrap();
+            e.score(&g, &input, n, &mut work.gates).unwrap();
+            e.mix(l, &g, input.values(), &mut y, &mut work, off, n)
                 .unwrap();
             outputs.push(y.to_vec().unwrap());
         }
         outputs
     };
+    let run = |off: &mut Offload| run_rows(off, TOKENS);
 
     let offload = |stream_from| {
         let cache = Some(3 * slot);
@@ -115,7 +116,19 @@ fn streamed_experts_change_no_bit() {
     let stats = off.stats;
     assert!(stats.loaded > TRANSIT_SLOTS as u64, "{stats:?}");
     assert!(stats.prefetched > 0, "{stats:?}");
-    for (l, (got, want)) in got.iter().zip(&want).enumerate() {
+    assert_same(&got, &want);
+
+    // A small batch after the streamed one finds none of its copies ahead.
+    let want = run_rows(&mut offload(usize::MAX), SMALL);
+    assert_same(&run_rows(&mut off, SMALL), &want);
+}
+
+/// Rows of a batch small enough that some of its experts run on the host
+/// and others go through transit slots of their own.
+const SMALL: usize = 12;
+
+fn assert_same(got: &[Vec<f32>], want: &[Vec<f32>]) {
+    for (l, (got, want)) in got.iter().zip(want).enumerate() {
         let changed = got
             .iter()
             .zip(want)

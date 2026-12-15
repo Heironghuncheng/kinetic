@@ -119,9 +119,37 @@ impl Ring {
     pub fn ahead(&self, l: usize, e: usize) -> Option<u32> {
         self.ahead_layer.filter(|&a| a == l).and(self.ahead[e])
     }
+
+    /// Whether copies ahead are queued or were made for a layer to come.
+    fn is_ahead(&self) -> bool {
+        self.ahead_layer.is_some() || !self.queue.is_empty()
+    }
+
+    /// Forgets the copies ahead of the streamed batch before, which a batch
+    /// that does not stream would otherwise find for its own layers.
+    fn forget(&mut self) {
+        self.queue.clear();
+        self.keep.clear();
+        self.ahead_layer = None;
+        self.ahead.fill(None);
+        self.open = None;
+    }
 }
 
 impl Offload<'_> {
+    /// Leaves the ring before a batch that does not stream: drops what the
+    /// streamed batch before copied or queued ahead, and has the main stream
+    /// wait for copies into transit slots still under way, which the batch
+    /// may load other experts into.
+    pub(super) fn leave_ring(&mut self, gpu: &Gpu) -> kinetic_cuda::Result<()> {
+        if !self.ring.is_ahead() {
+            return Ok(());
+        }
+        self.ring.forget();
+        self.copied.record(&self.copies)?;
+        gpu.stream.wait(&self.copied)
+    }
+
     /// Starts layer `l` in the ring, whose experts run `tokens_of` tokens
     /// each: of the copies ahead not staged yet, drops those of experts
     /// with too few tokens to copy.
