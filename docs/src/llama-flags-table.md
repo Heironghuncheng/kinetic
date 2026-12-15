@@ -21,7 +21,6 @@
 | `-md`, `--model-draft`, `--draft`, `--draft-max`, `--draft-min`, `-ngld` | speculative decoding is automatic and needs no draft model |
 | `-mu`, `--model-url` | name the Hugging Face repository instead: `-hf <org>/<repo>[:<quant>]` |
 | `-f`, `--file` | pipe the prompt in: `kinetic run <model> < prompt.txt` |
-| `--image` | send images to the server: `kinetic serve <model> --mmproj <projector>` |
 | `--control-vector`, `--control-vector-scaled` | control vectors are not supported yet; LoRA adapters are, with --lora |
 | `--grammar`, `--grammar-file`, `-j`, `--json-schema` | constrained output is in the server, through `grammar` and `response_format` |
 | `--api-key-file` | pass the key itself with --api-key |

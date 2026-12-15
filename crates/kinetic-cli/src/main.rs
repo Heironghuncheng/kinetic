@@ -38,6 +38,7 @@ use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
 use clap::{Args, Parser, Subcommand, ValueEnum};
+use kinetic_audio::AudioEncoder;
 use kinetic_gguf::{Gguf, GgufFile, TensorSource};
 use kinetic_models::lora::{Adapted, Adapter};
 use kinetic_models::warm::{self, Warm};
@@ -95,8 +96,19 @@ enum Command {
         )]
         prompt_flag: Option<String>,
         /// Write a receipt that reproduces the answer to FILE
-        #[arg(long, value_name = "FILE")]
+        #[arg(long, value_name = "FILE", conflicts_with_all = ["image", "audio"])]
         receipt: Option<PathBuf>,
+        /// Projector of a multimodal model, for images and sound [default:
+        /// the one stored with the model]
+        #[arg(long, value_name = "FILE")]
+        mmproj: Option<PathBuf>,
+        /// An image for the prompt, placed before its text; repeat for more
+        #[arg(long, value_name = "FILE")]
+        image: Vec<PathBuf>,
+        /// A WAV file for the prompt, placed before its text and after any
+        /// images; repeat for more
+        #[arg(long, value_name = "FILE")]
+        audio: Vec<PathBuf>,
         #[command(flatten)]
         gen: GenArgs,
     },
@@ -104,8 +116,8 @@ enum Command {
     Chat {
         #[command(flatten)]
         model: ModelArg,
-        /// Vision projector of a multimodal model [default: the one stored
-        /// with the model]
+        /// Projector of a multimodal model, for images and sound [default:
+        /// the one stored with the model]
         #[arg(long, value_name = "FILE")]
         mmproj: Option<PathBuf>,
         #[command(flatten)]
@@ -124,7 +136,8 @@ enum Command {
         /// Listen on Ollama's port, so apps made for Ollama work unchanged
         #[arg(long)]
         ollama: bool,
-        /// Vision projector of a multimodal model, so requests may carry images
+        /// Projector of a multimodal model, so requests may carry images and,
+        /// with an audio tower, sound
         #[arg(long, value_name = "FILE")]
         mmproj: Option<PathBuf>,
         /// Requests answered at once [default: as many as half the free
@@ -719,6 +732,9 @@ fn run(cli: Cli) -> Result<()> {
             prompt,
             prompt_flag,
             receipt,
+            mmproj,
+            image,
+            audio,
             gen,
         } => {
             let (model, first) = model.split()?;
@@ -728,13 +744,35 @@ fn run(cli: Cli) -> Result<()> {
                 }
                 (first, prompt) => first.or(prompt).or(prompt_flag),
             };
-            with_engine(&model, None, &gen.runtime, Some(1), |engine, device, _| {
-                let prompt = match prompt {
-                    Some(p) => p,
-                    None => std::io::read_to_string(std::io::stdin())?,
-                };
-                generate::answer(engine, &gen, &prompt, device, receipt.as_deref())
-            })
+            let read = |paths: &[PathBuf]| {
+                paths
+                    .iter()
+                    .map(|p| std::fs::read(p).map_err(|e| format!("{}: {e}", p.display())))
+                    .collect::<std::result::Result<Vec<_>, _>>()
+            };
+            let (images, audio) = (read(&image)?, read(&audio)?);
+            let mmproj = match images.is_empty() && audio.is_empty() {
+                true => mmproj,
+                false => mmproj.or_else(|| model.projector.clone()),
+            };
+            with_engine(
+                &model,
+                mmproj.as_deref(),
+                &gen.runtime,
+                Some(1),
+                |engine, device, _| {
+                    let prompt = match prompt {
+                        Some(p) => p,
+                        None => std::io::read_to_string(std::io::stdin())?,
+                    };
+                    let prompt = generate::Prompt {
+                        text: &prompt,
+                        images: &images,
+                        audio: &audio,
+                    };
+                    generate::answer(engine, &gen, prompt, device, receipt.as_deref())
+                },
+            )
         }
         Command::Chat { model, mmproj, gen } => {
             let mut model = model.locate()?;
@@ -1030,7 +1068,7 @@ fn with_engine(
         engine = engine.with_chat_template(&source)?;
     }
     let engine = match &projector {
-        Some(p) => {
+        Some(p) if has_vision(p.header()) => {
             #[allow(unused_mut)]
             let mut encoder = VisionEncoder::load(p)?;
             if encoder.n_embd_out() != n_embd {
@@ -1043,13 +1081,35 @@ fn with_engine(
             }
             engine.with_vision(encoder)?
         }
-        None => engine,
+        _ => engine,
+    };
+    let engine = match projector
+        .as_ref()
+        .map(|p| AudioEncoder::load(p))
+        .transpose()?
+    {
+        Some(Some(encoder)) => {
+            if encoder.n_embd_out() != n_embd {
+                return Err("the projector was made for a different model".into());
+            }
+            engine.with_audio(encoder)?
+        }
+        _ => engine,
     };
     f(
         &engine,
         &device,
         &tech::status(&runtime.turned_off(), kind, &Tech::ALL),
     )
+}
+
+/// Whether a projector file holds a vision tower; files from before audio
+/// towers do not say and always do.
+fn has_vision(header: &Gguf) -> bool {
+    header
+        .get("clip.has_vision_encoder")
+        .and_then(|v| v.as_bool())
+        .unwrap_or(true)
 }
 
 /// `wanted`, or when its cache would not fit beside the model on the CUDA

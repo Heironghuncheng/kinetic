@@ -49,7 +49,7 @@ curl http://127.0.0.1:8080/v1/chat/completions -H "Content-Type: application/jso
 ```
 
 The messages go through the model's own chat template. Content is a string
-or a list of parts of type `text` and `image_url`.
+or a list of parts of type `text`, `image_url` and `input_audio`.
 
 | Field | Meaning |
 |---|---|
@@ -245,6 +245,21 @@ fetches nothing.
 {"role": "user", "content": [
   {"type": "text", "text": "What is in this picture?"},
   {"type": "image_url", "image_url": {"url": "data:image/png;base64,iVBORw0KGgo..."}}
+]}
+```
+
+### Audio
+
+Started with a projector that holds an audio tower (LFM3-Omni's, for
+one), a model hears WAV files given as `input_audio` parts, in base64. The
+WAV may hold 8, 16, 24 or 32-bit integer or 32 or 64-bit float samples at
+any rate; channels are averaged and the rate converted to the encoder's.
+`/props` reports `"audio": true`.
+
+```json
+{"role": "user", "content": [
+  {"type": "input_audio", "input_audio": {"data": "UklGRi...", "format": "wav"}},
+  {"type": "text", "text": "Transcribe this."}
 ]}
 ```
 

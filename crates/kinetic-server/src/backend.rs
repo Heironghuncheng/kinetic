@@ -23,8 +23,8 @@ pub struct Job<'j> {
     pub logprobs: Option<&'j Logprobs>,
 }
 
-/// An encoded image whose rows take the place of the prompt's placeholder
-/// tokens from `at` on, one token per row.
+/// An encoded image, or a sound as one row of an image, whose rows take the
+/// place of the prompt's placeholder tokens from `at` on, one token per row.
 pub struct PromptImage {
     pub at: usize,
     pub image: Embeddings,

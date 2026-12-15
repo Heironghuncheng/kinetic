@@ -14,6 +14,20 @@ the rules in [Versioning](https://veloresearch.github.io/kinetic/versioning.html
 - Qwen4 (`qwen4exp`) takes images through its `qwen3vl_merger` projector,
   on the CPU and on CUDA, also with experts kept in host memory; a projector
   named `mmproj-<model>.gguf` next to the model is found on its own.
+- Images for LFM3-VL, LFM3-Omni and d1 through their `lfm3vl` vision
+  projector, sized and resized as llama.cpp does it; the encoder runs on the
+  CPU, the language model wherever it runs.
+- Sound for LFM3-Omni, LFM3-Audio and d1-Omni through their `lfm3a` audio
+  tower: WAV files of any sample format and rate, the log-mel front end and
+  the causal encoder as llama.cpp computes them, on the CPU.
+
+### Added
+
+- `kinetic run --image FILE` puts images before the prompt, with
+  `--mmproj` for the projector.
+- Audio input: `kinetic run --audio FILE`, `/audio PATH` in chat and
+  OpenAI `input_audio` parts in the server, with the new `kinetic-audio`
+  crate.
 
 ### Devices
 

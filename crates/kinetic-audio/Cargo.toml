@@ -1,0 +1,13 @@
+[package]
+name = "kinetic-audio"
+description = "Audio encoders that turn sound into language-model embeddings"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[dependencies]
+kinetic-cpu = { path = "../kinetic-cpu" }
+kinetic-gguf = { path = "../kinetic-gguf" }
+kinetic-quant = { path = "../kinetic-quant" }
+rayon.workspace = true

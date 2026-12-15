@@ -290,6 +290,7 @@ fn chat(engine: &Engine, req: ChatRequest, out: &mut impl Write) -> Result<(), A
         .chat_prompt(&req.messages, &options)
         .map_err(invalid)?;
     prompt.images = api::images(&req.messages)?;
+    prompt.audio = api::audio(&req.messages)?;
     if req.forces_call() && !prompt.tools.is_empty() {
         if request.grammar.is_some() {
             return Err(ApiError::invalid(
@@ -465,8 +466,10 @@ fn prepare_receipt(
     if engine.receipts().is_none() {
         return Err(ApiError::invalid("this server does not make receipts"));
     }
-    if !prompt.images.is_empty() {
-        return Err(ApiError::invalid("receipts do not cover images yet"));
+    if !prompt.images.is_empty() || !prompt.audio.is_empty() {
+        return Err(ApiError::invalid(
+            "receipts do not cover images or sound yet",
+        ));
     }
     receipt::seed(&mut request.sampling);
     Ok(())

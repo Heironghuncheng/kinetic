@@ -13,6 +13,7 @@ vulkan = ["dep:kinetic-vulkan", "kinetic-models/vulkan"]
 [dependencies]
 blake3 = { version = "1.8.7", features = ["mmap", "rayon"] }
 kinetic-cuda = { path = "../kinetic-cuda", optional = true }
+kinetic-audio = { path = "../kinetic-audio" }
 kinetic-gguf = { path = "../kinetic-gguf" }
 kinetic-grammar = { path = "../kinetic-grammar" }
 kinetic-ktc = { path = "../kinetic-ktc" }

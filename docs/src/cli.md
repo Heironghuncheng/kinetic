@@ -116,6 +116,16 @@ kinetic run model.gguf "Name three rivers." --temp 0.8 --receipt answer.json
 kinetic verify-receipt answer.json
 ```
 
+`--image FILE` puts an image before the prompt's text and `--audio FILE` a
+WAV file, after the images; repeat either for more. The model needs its
+projector, stored with it or given with `--mmproj FILE`. A receipt does
+not record images or sound, so they do not go together.
+
+```sh
+kinetic run LFM3-VL-2B-Q4_K_M.gguf --mmproj mmproj-LFM3-VL-2B-Q8_0.gguf --image photo.png "What is in this picture?"
+kinetic run LFM3-Omni-2B-Q4_K_M.gguf --mmproj mmproj-LFM3-Omni-2B-Q8_0.gguf --audio speech.wav "Transcribe this."
+```
+
 ### Generation options
 
 `run` and `chat` take these:
@@ -224,6 +234,7 @@ words are processed. Ctrl+C stops an answer, and the conversation goes on.
 | `/seed N` | makes answers repeatable; `/seed` alone picks a fresh seed each time |
 | `/sampling` | shows the sampling settings |
 | `/image PATH` | attaches an image to the next message; `/image` alone takes the image on the clipboard |
+| `/audio PATH` | attaches a WAV file to the next message, for models whose projector hears sound |
 | `/receipt [FILE]` | writes the [receipt](receipts.md) of the last answer to FILE, or prints it |
 | `/help` | lists the commands |
 | `/exit`, `/quit` | quits, as Ctrl+D does |
@@ -253,7 +264,7 @@ kinetic serve Qwen3.5-4B-Q4_K_M.gguf --mmproj Qwen3.5-4B-mmproj-F16.gguf
 | `--host <ADDR>` | address to listen on [default: 127.0.0.1] |
 | `--port <PORT>` | port [default: 8080, or 11434 with `--ollama`] |
 | `--ollama` | listen on Ollama's port, so apps made for Ollama work unchanged |
-| `--mmproj <FILE>` | vision projector of a multimodal model, so requests may carry images |
+| `--mmproj <FILE>` | projector of a multimodal model, so requests may carry images, and sound when it has an audio tower |
 | `--alias <NAME>` | model name the API reports [default: the file's name] |
 | `--api-key <KEY>` | require `Authorization: Bearer <KEY>` (or `X-Api-Key: <KEY>`) on every route but `/health`; others get 401 |
 

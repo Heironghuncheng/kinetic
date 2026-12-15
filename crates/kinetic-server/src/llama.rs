@@ -362,7 +362,7 @@ fn props(engine: &Engine) -> Value {
         "total_slots": slots,
         "model_alias": engine.name(),
         "model_path": engine.name(),
-        "modalities": {"vision": engine.sees_images(), "video": false, "audio": false},
+        "modalities": {"vision": engine.sees_images(), "video": false, "audio": engine.hears_audio()},
         "endpoint_slots": true,
         "endpoint_props": false,
         "endpoint_metrics": true,
