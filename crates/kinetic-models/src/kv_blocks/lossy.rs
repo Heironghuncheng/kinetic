@@ -2,8 +2,10 @@ use std::io;
 use std::path::PathBuf;
 
 use half::f16;
+use kinetic_cpu::pool;
 
 use super::codec::{Rounding, TileCodec};
+use super::store::{BlockStore, StoreStats};
 
 /// How keys and values are rounded.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -11,7 +13,6 @@ pub struct KvRounding {
     pub k: Rounding,
     pub v: Rounding,
 }
-use super::store::{BlockStore, StoreStats};
 
 /// Keys and values kept rounded by a [`TileCodec`], a tile of positions at
 /// a time and each head of keys and of values apart, the tiles from the
@@ -85,46 +86,98 @@ impl LossyTiles {
         self.store.record() as f64 / self.rows() as f64
     }
 
-    /// Rounds the next tile from its keys and values, f16 bits, a row of
-    /// every head per position.
+    /// Rounds the next tiles from their keys and values, f16 bits, a row of
+    /// every head per position, whole tiles only.
     pub fn push(&mut self, k: &[u16], v: &[u16]) -> io::Result<()> {
         let (dim, rows) = (self.codecs[0].dim, self.rows());
         let width = self.heads * dim;
-        let mut record = vec![0; self.store.record()];
-        let mut tile = vec![0.0; rows * dim];
-        for (i, x) in [k, v].into_iter().enumerate() {
-            for h in 0..self.heads {
-                for (r, row) in tile.chunks_exact_mut(dim).enumerate() {
-                    let src = &x[r * width + h * dim..][..dim];
-                    row.iter_mut()
-                        .zip(src)
-                        .for_each(|(o, &b)| *o = f16::from_bits(b).to_f32());
-                }
-                let (at, codec) = self.part(i, h);
-                codec.encode(&tile, &mut record[at..at + codec.tile_bytes()]);
-            }
+        let tiles = k.len() / (rows * width);
+        let parts = 2 * self.heads;
+        let encoded = pool::map(tiles * parts, |j| {
+            let (t, i, h) = (j / parts, j % parts / self.heads, j % self.heads);
+            let x = [k, v][i];
+            let tile: Vec<f32> = (0..rows)
+                .flat_map(|r| &x[(t * rows + r) * width + h * dim..][..dim])
+                .map(|&b| f16::from_bits(b).to_f32())
+                .collect();
+            let codec = &self.codecs[i];
+            let mut out = vec![0; codec.tile_bytes()];
+            codec.encode(&tile, &mut out);
+            out
+        });
+        for parts in encoded.chunks_exact(parts) {
+            let record: Vec<u8> = parts.concat();
+            self.store.write(self.tiles, 0, &record)?;
+            self.tiles += 1;
         }
-        self.store.write(self.tiles, 0, &record)?;
-        self.tiles += 1;
         Ok(())
     }
 
-    /// The keys and values of position `pos`, held, as f16 bits.
-    pub fn row(&mut self, pos: usize, k: &mut [u16], v: &mut [u16]) -> io::Result<()> {
-        let (dim, rows) = (self.codecs[0].dim, self.rows());
-        let slot = self.store.fetch(&[pos / rows])?[0];
-        let mut row = vec![0.0; dim];
+    /// Decodes `len` positions from `firsts[i]` into chunk `i` of `k` and of
+    /// `v`, f16 bits, a row of every head per position, for each position
+    /// given; the chunks of `None` stay as they are. Each run of positions
+    /// lies in one tile.
+    pub fn decode(
+        &mut self,
+        firsts: &[Option<usize>],
+        len: usize,
+        k: &mut [u16],
+        v: &mut [u16],
+    ) -> io::Result<()> {
+        let rows = self.rows();
+        let chunk = len * self.heads * self.codecs[0].dim;
+        let mut from = 0;
+        while from < firsts.len() {
+            let mut tiles: Vec<usize> = Vec::new();
+            let mut to = from;
+            while to < firsts.len() {
+                if let Some(p) = firsts[to] {
+                    if !tiles.contains(&(p / rows)) {
+                        if tiles.len() == self.store.ram_records() {
+                            break;
+                        }
+                        tiles.push(p / rows);
+                    }
+                }
+                to += 1;
+            }
+            let slots = self.store.fetch(&tiles)?;
+            let this = &*self;
+            pool::for_each_chunk_pair(
+                &mut k[from * chunk..to * chunk],
+                chunk,
+                &mut v[from * chunk..to * chunk],
+                chunk,
+                |i, k, v| {
+                    if let Some(p) = firsts[from + i] {
+                        let at = tiles.iter().position(|&t| t == p / rows).expect("fetched");
+                        this.decode_run(slots[at], p % rows, k, v);
+                    }
+                },
+            );
+            from = to;
+        }
+        Ok(())
+    }
+
+    /// Decodes rows `row..` of the tile in memory slot `slot`, as many as
+    /// `k` and `v` hold.
+    fn decode_run(&self, slot: usize, row: usize, k: &mut [u16], v: &mut [u16]) {
+        let dim = self.codecs[0].dim;
+        let width = self.heads * dim;
+        let record = self.store.slot(slot);
+        let mut values = vec![0.0; dim];
         for (i, out) in [k, v].into_iter().enumerate() {
-            for h in 0..self.heads {
-                let (at, codec) = self.part(i, h);
-                let record = self.store.slot(slot);
-                codec.decode_row(&record[at..at + codec.tile_bytes()], pos % rows, &mut row);
-                for (o, x) in out[h * dim..][..dim].iter_mut().zip(&row) {
-                    *o = f16::from_f32(*x).to_bits();
+            for (r, out) in out.chunks_exact_mut(width).enumerate() {
+                for h in 0..self.heads {
+                    let (at, codec) = self.part(i, h);
+                    codec.decode_row(&record[at..at + codec.tile_bytes()], row + r, &mut values);
+                    for (o, x) in out[h * dim..][..dim].iter_mut().zip(&values) {
+                        *o = f16::from_f32(*x).to_bits();
+                    }
                 }
             }
         }
-        Ok(())
     }
 
     /// Drops the tiles from the one holding `pos` on.

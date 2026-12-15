@@ -34,6 +34,8 @@ pub struct KvTiers {
 const TILE: usize = 128;
 /// Latest positions that stay exact, past those a checkpoint may undo.
 const KEEP_EXACT: usize = 2 * TILE;
+/// Most tiles rounded together.
+const ROUNDED_AT_ONCE: usize = 64;
 
 /// What the tiers of one or more layers have done.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
@@ -334,23 +336,19 @@ impl TieredKv {
         self.stats.asked += blocks.len() as u64;
         self.stats.device_hits += (blocks.len() - plan.misses.len()) as u64;
         let (block, kv_bytes) = (ratio * self.paged.kv_dim(), self.kv_bytes());
+        let rounded = self.rounded();
         let (mut count, mut staged) = (0, 0);
+        let mut decode = Vec::with_capacity(STAGED);
         let start = std::time::Instant::now();
         for (i, miss) in plan.misses.iter().enumerate() {
-            let rounded = self.lossy.as_ref().map_or(0, |l| l.borrow().positions());
-            let from = if miss.block * ratio < pos {
-                let k = &mut self.staged_k.as_mut_slice()[staged * block..][..block];
-                let v = &mut self.staged_v.as_mut_slice()[staged * block..][..block];
-                if miss.block * ratio < rounded {
-                    let mut lossy = self.lossy.as_ref().expect("rounded rows").borrow_mut();
-                    let kv_dim = self.paged.kv_dim();
-                    for r in 0..ratio {
-                        let rows = r * kv_dim..(r + 1) * kv_dim;
-                        lossy
-                            .row(miss.block * ratio + r, &mut k[rows.clone()], &mut v[rows])
-                            .map_err(store_error)?;
-                    }
+            let first = miss.block * ratio;
+            let from = if first < pos {
+                if first < rounded {
+                    decode.push(Some(first));
                 } else {
+                    decode.push(None);
+                    let k = &mut self.staged_k.as_mut_slice()[staged * block..][..block];
+                    let v = &mut self.staged_v.as_mut_slice()[staged * block..][..block];
                     let store = self.store.get_mut();
                     let slot = store.fetch(&[miss.block]).map_err(store_error)?[0];
                     let record = store.slot(slot);
@@ -372,6 +370,18 @@ impl TieredKv {
             count += 1;
             let done = i + 1 == plan.misses.len();
             if staged == STAGED || 3 * count == self.moves.len() || done {
+                if decode.iter().any(Option::is_some) {
+                    let lossy = self.lossy.as_ref().expect("rounded rows");
+                    lossy
+                        .borrow_mut()
+                        .decode(
+                            &decode,
+                            ratio,
+                            &mut self.staged_k.as_mut_slice()[..staged * block],
+                            &mut self.staged_v.as_mut_slice()[..staged * block],
+                        )
+                        .map_err(store_error)?;
+                }
                 // SAFETY: the host buffers are rewritten only after the
                 // stream synchronizes, below or in the next `bring`.
                 unsafe {
@@ -388,6 +398,7 @@ impl TieredKv {
                     gpu.stream.synchronize()?;
                 }
                 (count, staged) = (0, 0);
+                decode.clear();
             }
         }
         self.stats.staging_seconds += start.elapsed().as_secs_f64();
@@ -469,18 +480,20 @@ impl TieredKv {
         let mut lossy = lossy.borrow_mut();
         let mut store = self.store.borrow_mut();
         let (ratio, kv_dim, kv_bytes) = (self.ratio(), self.paged.kv_dim(), self.kv_bytes());
-        while lossy.positions() + TILE + KEEP_EXACT <= len {
-            let first = lossy.positions() / ratio;
-            let (mut k, mut v) = (vec![0u16; TILE * kv_dim], vec![0u16; TILE * kv_dim]);
-            for (i, b) in (first..first + TILE / ratio).enumerate() {
+        let rows = ratio * kv_dim;
+        let tiles = len.saturating_sub(KEEP_EXACT) / TILE;
+        while lossy.positions() / TILE < tiles {
+            let ready = (tiles - lossy.positions() / TILE).min(ROUNDED_AT_ONCE);
+            let blocks = lossy.positions() / ratio..(lossy.positions() + ready * TILE) / ratio;
+            let (mut k, mut v) = (vec![0; blocks.len() * rows], vec![0; blocks.len() * rows]);
+            for (i, b) in blocks.clone().enumerate() {
                 let slot = store.fetch(&[b]).map_err(store_error)?[0];
                 let record = store.slot(slot);
-                let rows = i * ratio * kv_dim..(i + 1) * ratio * kv_dim;
-                widen(&record[..kv_bytes], &mut k[rows.clone()]);
-                widen(&record[kv_bytes..2 * kv_bytes], &mut v[rows]);
+                widen(&record[..kv_bytes], &mut k[i * rows..][..rows]);
+                widen(&record[kv_bytes..2 * kv_bytes], &mut v[i * rows..][..rows]);
             }
             lossy.push(&k, &v).map_err(store_error)?;
-            (first..first + TILE / ratio).for_each(|b| store.discard(b));
+            blocks.for_each(|b| store.discard(b));
         }
         Ok(())
     }

@@ -214,18 +214,26 @@ fn rounded_tiles_come_back_by_position() {
     };
     let mut tiles = LossyTiles::new(rounding, rows, dim, heads, 1, path);
     let row = |p: usize, i: usize| half::f16::from_f32((p * 7 + i) as f32 / 50.0 - 1.0).to_bits();
-    for t in 0..3 {
-        let k: Vec<u16> = (0..rows * heads * dim)
+    let tile = |t: usize| -> Vec<u16> {
+        (0..rows * heads * dim)
             .map(|j| row(t * rows + j / (heads * dim), j % (heads * dim)))
-            .collect();
-        tiles.push(&k, &k).unwrap();
-    }
+            .collect()
+    };
+    tiles.push(&tile(0), &tile(0)).unwrap();
+    let two = [tile(1), tile(2)].concat();
+    tiles.push(&two, &two).unwrap();
     assert_eq!(tiles.positions(), 24);
-    let (mut k, mut v) = (vec![0; heads * dim], vec![0; heads * dim]);
-    tiles.row(13, &mut k, &mut v).unwrap();
-    for (i, &b) in k.iter().enumerate() {
-        let want = half::f16::from_bits(row(13, i)).to_f32();
-        assert!((half::f16::from_bits(b).to_f32() - want).abs() < 0.02);
+    let width = heads * dim;
+    let (mut k, mut v) = (vec![0; 3 * 2 * width], vec![0; 3 * 2 * width]);
+    tiles
+        .decode(&[Some(13), None, Some(2)], 2, &mut k, &mut v)
+        .unwrap();
+    assert!(k[2 * width..4 * width].iter().all(|&b| b == 0));
+    for (chunk, first) in [(0, 13), (2, 2)] {
+        for (i, &b) in k[chunk * 2 * width..][..2 * width].iter().enumerate() {
+            let want = half::f16::from_bits(row(first + i / width, i % width)).to_f32();
+            assert!((half::f16::from_bits(b).to_f32() - want).abs() < 0.02);
+        }
     }
     tiles.forget_from(13);
     assert_eq!(tiles.positions(), 8);
