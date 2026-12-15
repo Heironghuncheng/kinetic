@@ -67,8 +67,11 @@ propose the next draft:
   a CUDA GPU it runs beside the model on the same device. A drafter file
   whose name contains `dflash2` beside the model is found by itself;
   `--model-draft <FILE>` names one. `scripts/dflash2_to_gguf.py` converts
-  the published safetensors to one GGUF file, and `kinetic quantize` makes
-  a Q8_0 copy.
+  the published safetensors to one GGUF file, and
+  `kinetic quantize <file> <out> Q8_0` makes the Q8_0 copy to use: half
+  the size, and the same drafts on a GPU, which runs BF16 weights as Q8_0.
+  The drafter reads, after each of its target layers, the input the next
+  layer's token mixer takes from the model's residual streams.
 
 A draft can branch into a tree of alternatives, all checked in the same
 pass, with each row seeing only its own path (as in SpecInfer, Miao et al.,

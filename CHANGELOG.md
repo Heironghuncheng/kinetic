@@ -14,7 +14,11 @@ the rules in [Versioning](https://veloresearch.github.io/kinetic/versioning.html
   and beside the model on a CUDA GPU. Every draft is still verified, so the
   output is the same as without it. A drafter beside the model is found by
   itself, or named with `--model-draft` (`-md`).
-  `scripts/dflash2_to_gguf.py` converts the published checkpoint to GGUF.
+  `scripts/dflash2_to_gguf.py` converts the published checkpoint to GGUF;
+  its Q8_0 copy from `kinetic quantize` is half the size and drafts the
+  same on a GPU. Drafting pays where the drafter's long guesses come true,
+  as in edits; elsewhere RAD-1's cost rule leaves it out on GPUs where a
+  wide pass still costs several plain ones.
 
 ### Models
 
