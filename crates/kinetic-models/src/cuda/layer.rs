@@ -29,7 +29,7 @@ pub(super) enum CudaMixer {
     /// Attention by relative distance, run by its network.
     Relative(CudaRelative),
     /// Attention over the positions an indexer picks.
-    Sparse(CudaSparse),
+    Sparse(Box<CudaSparse>),
     /// Hashed n-gram inputs, run by their model's streams.
     Ngram(CudaNgram),
 }
@@ -77,7 +77,7 @@ impl CudaMixer {
                     "attention by relative distance does not run on CUDA yet".into(),
                 ))
             }
-            Mixer::Sparse(s) => CudaMixer::Sparse(CudaSparse::upload(gpu, s)?),
+            Mixer::Sparse(s) => CudaMixer::Sparse(Box::new(CudaSparse::upload(gpu, s)?)),
             Mixer::Ngram(g) => CudaMixer::Ngram(CudaNgram::upload(gpu, g)?),
         })
     }

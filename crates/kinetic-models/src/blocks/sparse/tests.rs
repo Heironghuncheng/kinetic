@@ -85,12 +85,12 @@ fn weights() -> Vec<Vec<u8>> {
 /// blocks it keeps.
 fn setup(a: &SparseAttention) -> (SparseState, Vec<f32>, Vec<usize>) {
     let mut state = SparseState::default();
-    a.forward(&random(LEN * D, 5), 0, None, &mut state);
+    a.forward(&random(LEN * D, 5), 0, None, None, &mut state);
     let h = random(D, 7);
     let mut p = a.project(&h);
     let raw = p.pop().unwrap();
     let iq = p.pop().unwrap();
-    let keep = a.select(&iq, &raw, 1, LEN, None, &state.keys);
+    let keep = a.select(&iq, &raw, &[[LEN; 3]], None, &state);
     let kept = keep.kept(0, LEN / a.ratio);
     assert!(kept.len() == a.top, "the token selects");
     (state, h, kept)
@@ -116,7 +116,7 @@ fn attention_reads_only_the_blocks_it_selects() {
     let w = weights();
     let a = sparse(&w);
     let (state, h, kept) = setup(&a);
-    let plain = a.forward(&h, LEN, None, &mut state.clone());
+    let plain = a.forward(&h, LEN, None, None, &mut state.clone());
     let kv_dim = state.kv.k.len() / LEN;
     let mut picked = without_blocks(&state, a.ratio);
     for b in kept {
@@ -124,7 +124,10 @@ fn attention_reads_only_the_blocks_it_selects() {
         picked.kv.k[rows.clone()].copy_from_slice(&state.kv.k[rows.clone()]);
         picked.kv.v[rows.clone()].copy_from_slice(&state.kv.v[rows]);
     }
-    assert_eq!(bits(&a.forward(&h, LEN, None, &mut picked)), bits(&plain));
+    assert_eq!(
+        bits(&a.forward(&h, LEN, None, None, &mut picked)),
+        bits(&plain)
+    );
 }
 
 #[test]
@@ -132,7 +135,7 @@ fn selected_blocks_through_memory_and_a_file_give_the_same_attention() {
     let w = weights();
     let a = sparse(&w);
     let (state, h, kept) = setup(&a);
-    let plain = a.forward(&h, LEN, None, &mut state.clone());
+    let plain = a.forward(&h, LEN, None, None, &mut state.clone());
     let kv_dim = state.kv.k.len() / LEN;
     let row = a.ratio * kv_dim;
     let path = std::env::temp_dir().join(format!("kinetic-sparse-{}", std::process::id()));
@@ -151,5 +154,8 @@ fn selected_blocks_through_memory_and_a_file_give_the_same_attention() {
         cached.kv.k[b * row..][..row].copy_from_slice(&record[..row]);
         cached.kv.v[b * row..][..row].copy_from_slice(&record[row..]);
     }
-    assert_eq!(bits(&a.forward(&h, LEN, None, &mut cached)), bits(&plain));
+    assert_eq!(
+        bits(&a.forward(&h, LEN, None, None, &mut cached)),
+        bits(&plain)
+    );
 }
