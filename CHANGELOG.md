@@ -16,10 +16,14 @@ the rules in [Versioning](https://veloresearch.github.io/kinetic/versioning.html
   run with every key and value on the GPU. It turns on by itself when the
   keys and values would take more than a quarter of the GPU's memory;
   `--off xlc-1` keeps them on the GPU and `--kv-dir` places the file.
-- `--kv-store kvarn2|ternary|q8-ternary` keeps them rounded in RAM and on
-  disk after KVarN's Hadamard rotation and balancing, for contexts that do
-  not fit otherwise. It changes the answers, is off by default, and
-  receipts record it.
+- `--kv-store kvarn2-ternary|kvarn2|q8-ternary|ternary` (experimental)
+  keeps them rounded in RAM and on disk after KVarN's Hadamard rotation and
+  balancing, for contexts that do not fit otherwise. It changes the
+  answers, is off by default, and receipts record it. `kvarn2-ternary`,
+  keys in two bits and values ternary, takes a seventh of the bytes and
+  answered five of five questions on a 36K-token text; ternary keys did
+  not, see
+  [How it is fast](https://veloresearch.github.io/kinetic/how-it-is-fast.html#xlc-1).
 - Sparse attention on CUDA takes rotary scaling (`--rope-scaling yarn`),
   for contexts past the trained length.
 

@@ -385,9 +385,10 @@ struct RuntimeArgs {
     #[arg(long, value_name = "DIR")]
     kv_dir: Option<PathBuf>,
     /// How XLC-1 keeps keys and values in RAM and on disk: exactly, or
-    /// rounded after KVarN's rotation and balancing, which changes outputs:
-    /// kvarn2 in two bits, ternary in under two, q8-ternary with keys in
-    /// eight bits and values ternary
+    /// rounded after KVarN's rotation and balancing, which changes outputs
+    /// (experimental): kvarn2 in two bits, kvarn2-ternary with keys in two
+    /// bits and values ternary, q8-ternary with keys in eight bits and
+    /// values ternary, ternary in under two bits
     #[arg(long, value_enum, value_name = "FORMAT", default_value_t = KvStore::F16)]
     kv_store: KvStore,
     /// Sign receipts with this Ed25519 secret key: 32 bytes or 64 hex digits
@@ -462,6 +463,7 @@ struct OffArg {
 enum KvStore {
     F16,
     Kvarn2,
+    Kvarn2Ternary,
     Ternary,
     Q8Ternary,
 }
@@ -472,6 +474,7 @@ impl KvStore {
         let (k, v) = match self {
             KvStore::F16 => return None,
             KvStore::Kvarn2 => (Rounding::TwoBit, Rounding::TwoBit),
+            KvStore::Kvarn2Ternary => (Rounding::TwoBit, Rounding::Ternary),
             KvStore::Ternary => (Rounding::Ternary, Rounding::Ternary),
             KvStore::Q8Ternary => (Rounding::Q8, Rounding::Ternary),
         };

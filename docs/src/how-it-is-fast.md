@@ -262,7 +262,14 @@ nothing is approximated: given the same blocks, attention reads the same
 bits, and a run with XLC-1 gives exactly the tokens of a run with every key
 and value on the GPU. The cache keeps the blocks used last, a block used
 often for a little longer, and prompts run in batches whose picked blocks
-fit it together.
+fit it together; a batch whose tokens pick more than the cache holds goes
+to attention in smaller groups of tokens, which changes no bit either.
+
+On a 36K-token prompt with a cache of 3,931 blocks per layer, under half
+of the context, 75% of the blocks the prompt picked were already on the
+GPU and 92-98% of those the answers picked; the answers to five questions
+were the same tokens as with everything on the GPU. The prompt ran at
+about half the speed, as each batch waits for its blocks to arrive.
 
 XLC-1 turns on by itself when the keys and values would take more than a
 quarter of the GPU's memory, and `--off xlc-1` keeps them on the GPU.
@@ -277,7 +284,22 @@ longer contexts: rotated by a Hadamard transform and balanced by scales per
 channel and per position as in KVarN (Muller et al., 2026), then stored in
 two bits or as ternary values with a scale per group (VidKV, Tao et al.,
 2025, rounds values to ternary). This changes the answers, so it is never
-on by default, and receipts record it.
+on by default, and receipts record it. It is experimental. Measured on the
+same 36K-token prompt and five questions, greedy:
+
+| `--kv-store` | keys, values | bytes per token, 10 layers | right answers | same tokens as exact |
+| --- | --- | ---: | ---: | ---: |
+| exact | f16, f16 | 20,480 | 5 of 5 | 5 of 5 |
+| `q8-ternary` | 8 bits, ternary | 6,560 | 5 of 5 | 2 of 5 |
+| `kvarn2` | 2 bits, 2 bits | 3,120 | 5 of 5 | 0 of 5 |
+| `kvarn2-ternary` | 2 bits, ternary | 2,800 | 5 of 5 | 1 of 5 |
+| `ternary` | ternary, ternary | 2,480 | 0 of 4 | 0 of 4 |
+
+Ternary keys lose the facts: the model answers that the text never says
+them. Keys in two bits keep them, and rounded values cost far less than
+rounded keys. The other stores reword answers but keep the facts. The
+rounded blocks are decoded on the CPU over all cores as they are copied,
+which kept the prompt as fast as the exact one.
 
 ## References
 
