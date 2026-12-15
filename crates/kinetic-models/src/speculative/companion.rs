@@ -57,41 +57,79 @@ pub trait Companion {
     fn reset(&mut self);
 }
 
+impl<C: Companion + ?Sized> Companion for Box<C> {
+    fn target_layers(&self) -> &[usize] {
+        (**self).target_layers()
+    }
+
+    fn reads_layer_outputs(&self) -> bool {
+        (**self).reads_layer_outputs()
+    }
+
+    fn n_embd(&self) -> usize {
+        (**self).n_embd()
+    }
+
+    fn vocab(&self) -> usize {
+        (**self).vocab()
+    }
+
+    fn max_draft(&self) -> usize {
+        (**self).max_draft()
+    }
+
+    fn committed(&self) -> usize {
+        (**self).committed()
+    }
+
+    fn commit(&mut self, features: &[f32]) {
+        (**self).commit(features);
+    }
+
+    fn draft(
+        &mut self,
+        anchor: u32,
+        n: usize,
+        embed: &dyn Fn(u32) -> Vec<f32>,
+        head: &dyn Fn(&[f32]) -> Vec<f32>,
+    ) -> Vec<(u32, f32)> {
+        (**self).draft(anchor, n, embed, head)
+    }
+
+    fn reset(&mut self) {
+        (**self).reset();
+    }
+}
+
 /// Drafts with a target's [`Companion`]. A context lookup is tried first,
 /// since a match there is free and usually long; the companion fills in
 /// where there is nothing to copy.
-pub struct CompanionDrafter<'a> {
-    companion: Box<dyn Companion + 'a>,
+pub struct CompanionDrafter<C> {
+    companion: C,
     /// Where each of the companion's target layers sits in a row of the
     /// target's hidden states, in units of its width.
     slots: Vec<usize>,
     pub lookup: Option<Lookup>,
 }
 
-impl<'a> CompanionDrafter<'a> {
+impl<C: Companion> CompanionDrafter<C> {
     /// Makes `model` return the hidden states `companion` reads with every
     /// run; fails when the companion was not made for the model.
-    pub fn new<M: Host>(
-        companion: Box<dyn Companion + 'a>,
-        model: &mut M,
-    ) -> Result<Self, LoadError> {
-        model.set_taps(companion_taps(&*companion, model)?)?;
+    pub fn new<M: Host>(companion: C, model: &mut M) -> Result<Self, LoadError> {
+        model.set_taps(companion_taps(&companion, model)?)?;
         CompanionDrafter::tapped(companion, model)
     }
 
     /// Drafts with `companion` on `model`, which must already return the
     /// hidden states [`companion_taps`] gives.
-    pub fn tapped<M: Host>(
-        companion: Box<dyn Companion + 'a>,
-        model: &M,
-    ) -> Result<Self, LoadError> {
-        let taps = companion_taps(&*companion, model)?;
+    pub fn tapped<M: Host>(companion: C, model: &M) -> Result<Self, LoadError> {
+        let taps = companion_taps(&companion, model)?;
         if model.taps() != taps.as_slice() {
             return Err(LoadError(
                 "the model does not return the hidden states the drafter reads".into(),
             ));
         }
-        let slots = visits(&*companion, model)?
+        let slots = visits(&companion, model)?
             .iter()
             .map(|l| taps.iter().position(|i| i == l).map_or(0, |i| i + 1))
             .collect();
@@ -163,7 +201,7 @@ pub fn companion_taps(
     Ok(taps)
 }
 
-impl<M: Host> Drafter<M> for CompanionDrafter<'_> {
+impl<M: Host, C: Companion> Drafter<M> for CompanionDrafter<C> {
     fn observe(&mut self, model: &M, tokens: &[u32], hidden: &[f32]) {
         if tokens.is_empty() {
             return;
@@ -209,7 +247,8 @@ impl<M: Host> Drafter<M> for CompanionDrafter<'_> {
     }
 }
 
-type LoadCompanion = for<'a> fn(&'a dyn TensorSource) -> Result<Box<dyn Companion + 'a>, LoadError>;
+type LoadCompanion =
+    for<'a> fn(&'a dyn TensorSource) -> Result<Box<dyn Companion + Send + 'a>, LoadError>;
 
 /// Drafters published beside their targets: the target architectures, how
 /// the drafter's file name in the target's folder looks, the drafter's
@@ -303,7 +342,9 @@ pub fn find_companion(
 }
 
 /// Loads the companion drafter in `file`, found by [`find_companion`].
-pub fn load_companion(file: &dyn TensorSource) -> Result<Box<dyn Companion + '_>, LoadError> {
+pub fn load_companion(
+    file: &dyn TensorSource,
+) -> Result<Box<dyn Companion + Send + '_>, LoadError> {
     let arch = file.header().architecture().unwrap_or_default();
     let pairing = PAIRINGS
         .iter()

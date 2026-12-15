@@ -40,8 +40,9 @@ use std::process::ExitCode;
 use clap::{Args, Parser, Subcommand, ValueEnum};
 use kinetic_gguf::{Gguf, GgufFile, TensorSource};
 use kinetic_models::lora::{Adapted, Adapter};
+use kinetic_models::speculative::{companion_taps, find_companion, load_companion};
 use kinetic_models::warm::{self, Warm};
-use kinetic_models::{Embedder, Model, RopeScaling, ScalingKind};
+use kinetic_models::{Dflash2, Embedder, Model, RopeScaling, ScalingKind};
 use kinetic_server::{Backend, CpuBackend, Embeddings, Engine, Request, Sampling};
 use kinetic_vision::VisionEncoder;
 
@@ -399,6 +400,11 @@ struct RuntimeArgs {
     /// LoRA adapters with scales, as FILE:SCALE, comma-separated; repeatable
     #[arg(long, value_name = "FILE:SCALE", value_delimiter = ',')]
     lora_scaled: Vec<String>,
+    /// A drafter published for the model, such as a DFlash2 GGUF, that
+    /// RAD-1 drafts with beside its own drafters [default: one found beside
+    /// the model file]
+    #[arg(long, value_name = "FILE")]
+    model_draft: Option<PathBuf>,
     #[command(flatten)]
     off: OffArg,
     #[command(flatten)]
@@ -970,7 +976,17 @@ fn with_engine(
         true => Some(1),
         false => parallel,
     };
-    let (placed, kind) = backend(&model, path, runtime, context, parallel)?;
+    let draft_file = match runtime.is_off(Tech::Rad1) {
+        true => None,
+        false => find_companion(path, file.source().header(), runtime.model_draft.as_deref())?
+            .map(|p| GgufFile::open(&p).map_err(|e| format!("{}: {e}", p.display())))
+            .transpose()?,
+    };
+    let draft = draft_file
+        .as_ref()
+        .map(|f| Draft::open(f, source, &scaling, runtime))
+        .transpose()?;
+    let (placed, kind) = backend(&model, draft.as_ref(), path, runtime, context, parallel)?;
     let Placed {
         mut backends,
         device,
@@ -1060,6 +1076,53 @@ fn default_slots(model: &Model, context: usize) -> usize {
     })
 }
 
+/// A drafter published for the model and what drafting with it takes on
+/// each device: a DFlash2 drafter runs beside a CUDA model, any companion
+/// on the CPU, on a copy of the model that returns the hidden states it
+/// reads.
+struct Draft<'a> {
+    file: &'a GgufFile,
+    dflash2: Option<Dflash2<'a>>,
+    tapped: Option<Model<'a>>,
+}
+
+impl<'a> Draft<'a> {
+    fn open(
+        file: &'a GgufFile,
+        model: &'a dyn TensorSource,
+        scaling: &RopeScaling,
+        runtime: &RuntimeArgs,
+    ) -> Result<Draft<'a>> {
+        let dflash2 = match file.header().architecture() {
+            Some("dflash2") => Some(Dflash2::load(file)?),
+            _ => None,
+        };
+        let tapped = match runtime.device {
+            Device::Auto | Device::Cpu => {
+                let mut tapped = kinetic_models::load_with(model, scaling)?;
+                if runtime.is_off(Tech::Shortlist) {
+                    tapped.disable_shortlist();
+                }
+                tapped.set_taps(companion_taps(&*load_companion(file)?, &tapped)?);
+                Some(tapped)
+            }
+            _ => None,
+        };
+        Ok(Draft {
+            file,
+            dflash2,
+            tapped,
+        })
+    }
+
+    /// A CPU backend drafting with the companion, when it loads.
+    fn on_cpu(&'a self) -> Option<CpuBackend<'a>> {
+        let tapped = self.tapped.as_ref()?;
+        let companion = load_companion(self.file).ok()?;
+        CpuBackend::with_companion(tapped, companion).ok()
+    }
+}
+
 /// Backends for one model on one device, one per request answered at once.
 struct Placed<'a> {
     backends: Vec<Box<dyn Backend + 'a>>,
@@ -1073,22 +1136,24 @@ struct Placed<'a> {
 /// as memory allows, the device's description and its kind.
 fn backend<'a>(
     model: &'a Model<'a>,
+    draft: Option<&'a Draft<'a>>,
     path: &Path,
     runtime: &RuntimeArgs,
     context: usize,
     parallel: Option<usize>,
 ) -> Result<(Placed<'a>, Device)> {
     let picked = gpu::pick(runtime.device, |kind| match kind {
-        Device::Cuda => cuda_backend(model, path, runtime, context, parallel),
+        Device::Cuda => cuda_backend(model, draft, path, runtime, context, parallel),
         _ => vulkan_backend(model, path, runtime, context),
     })?;
     if let Some(gpu) = picked {
         return Ok(gpu);
     }
     let rad1 = !runtime.is_off(Tech::Rad1);
-    let new = || match rad1 {
-        true => CpuBackend::new(model),
-        false => CpuBackend::new(model).without_drafts(),
+    let new = || match (rad1, draft.and_then(Draft::on_cpu)) {
+        (true, Some(backend)) => backend,
+        (true, None) => CpuBackend::new(model),
+        (false, _) => CpuBackend::new(model).without_drafts(),
     };
     let cpu = match warm_cache(model, path, runtime, None) {
         Some(w) => new().with_warm(w),
@@ -1117,6 +1182,7 @@ fn backend<'a>(
 #[cfg(feature = "cuda")]
 fn cuda_backend<'a>(
     model: &'a Model<'a>,
+    draft: Option<&'a Draft<'a>>,
     path: &Path,
     runtime: &RuntimeArgs,
     context: usize,
@@ -1131,7 +1197,8 @@ fn cuda_backend<'a>(
         cache_v: runtime.cache_type_v.into(),
         ..kinetic_models::cuda::Placement::default()
     };
-    let gpu = match kinetic_server::CudaBackend::with_placement(model, context, placement) {
+    let drafter = draft.and_then(|d| d.dflash2.as_ref());
+    let gpu = match kinetic_server::CudaBackend::with_drafter(model, context, placement, drafter) {
         Ok(gpu) if runtime.is_off(Tech::Rad1) => gpu.without_drafts(),
         Ok(gpu) => gpu,
         Err(e) => return Some(Err(e)),
@@ -1163,6 +1230,7 @@ fn cuda_backend<'a>(
 #[cfg(not(feature = "cuda"))]
 fn cuda_backend<'a>(
     _model: &'a Model<'a>,
+    _draft: Option<&'a Draft<'a>>,
     _path: &Path,
     _runtime: &RuntimeArgs,
     _context: usize,

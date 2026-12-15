@@ -170,23 +170,26 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 let taps = companion_taps(&probe, &gpu)?;
                 Host::set_taps(&mut gpu, taps)?;
             }
-            let gpu = gpu;
+            // drafters share it as the server's slots do
+            #[allow(clippy::arc_with_non_send_sync)]
+            let gpu = std::sync::Arc::new(gpu);
             let make = || -> Box<dyn Companion + '_> {
                 let d = drafter.as_ref().expect("a drafter");
-                Box::new(CudaDflash2::new(&gpu, d).expect("the drafter fits the GPU"))
+                let shared = std::sync::Arc::clone(&gpu);
+                Box::new(CudaDflash2::new(shared, d).expect("the drafter fits the GPU"))
             };
             let companions: Companions = drafter.is_some().then_some(&make);
             let state = || gpu.new_state().expect("GPU state");
             // untimed, so that the experts' pages and cache are warm for both
             plain(
-                &gpu,
+                &*gpu,
                 &mut Greedy,
                 &mut state(),
                 &workloads[0].1[0],
                 32,
                 stop,
             );
-            run(&gpu, state, &workloads, &args, (stop, decode), companions);
+            run(&*gpu, state, &workloads, &args, (stop, decode), companions);
             if let Some(stats) = gpu.stats() {
                 println!("experts: {stats}");
             }
@@ -369,7 +372,7 @@ fn decoder<'a, M: Predictor + Host + 'a>(
         Some((base, verify)) => (base, Some(verify)),
         None => (name, None),
     };
-    let companion = || -> Option<CompanionDrafter<'a>> {
+    let companion = || -> Option<CompanionDrafter<Box<dyn Companion + 'a>>> {
         let mut c = CompanionDrafter::tapped(companions?(), model).ok()?;
         c.lookup = None;
         Some(c)

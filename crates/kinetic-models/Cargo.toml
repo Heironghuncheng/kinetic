@@ -42,6 +42,10 @@ name = "cuda_speculative"
 required-features = ["cuda"]
 
 [[example]]
+name = "cuda_dflash2"
+required-features = ["cuda"]
+
+[[example]]
 name = "vulkan_parity"
 required-features = ["vulkan"]
 

@@ -5,10 +5,12 @@ use std::sync::Arc;
 use std::time::Instant;
 
 use kinetic_cuda::MAX_BATCH;
-use kinetic_models::cuda::{CudaModel, CudaRunner, CudaState, Placement, PREFILL_GRID};
-use kinetic_models::speculative::{Decoder, Ensemble, Policy};
+use kinetic_models::cuda::{
+    CudaDflash2, CudaModel, CudaRunner, CudaState, Placement, PREFILL_GRID,
+};
+use kinetic_models::speculative::{CompanionDrafter, Decoder, Ensemble, Host, Policy};
 use kinetic_models::warm::{Runner, Warm};
-use kinetic_models::{LoadError, Model, State};
+use kinetic_models::{Dflash2, LoadError, Model, State};
 
 use crate::backend::{image_inputs, Backend, Job, PromptImage, Timings};
 use crate::cpu::CpuBackend;
@@ -25,7 +27,7 @@ use crate::sequence::{self, Run, Sequence};
 pub struct CudaBackend<'a> {
     gpu: Arc<CudaModel<'a>>,
     model: &'a Model<'a>,
-    decoder: Decoder<Ensemble<Source<CudaModel<'a>>>>,
+    decoder: Decoder<Ensemble<Source<CudaModel<'a>, CompanionDrafter<CudaDflash2<'a>>>>>,
     cached: Option<Sequence<CudaState>>,
     /// The length `cached` had when it began to run ahead of a request.
     ahead: Option<usize>,
@@ -38,6 +40,9 @@ pub struct CudaBackend<'a> {
     device: String,
     /// Most draft tokens per step when the device runs only this request.
     max_draft: usize,
+    /// Where the slots made from this backend get their own drafters on the
+    /// weights of the one its decoder drafts with.
+    companion: Option<CudaDflash2<'a>>,
 }
 
 /// A prompt's state to keep in the warm cache once the reply is out.
@@ -66,6 +71,20 @@ fn cuda_error(e: kinetic_cuda::Error) -> LoadError {
     LoadError(format!("CUDA: {e}"))
 }
 
+/// A drafter for one sequence on the weights of `companion`, competing with
+/// the server's others.
+fn companion_drafter<'a>(
+    gpu: &CudaModel<'a>,
+    companion: &Option<CudaDflash2<'a>>,
+) -> Result<Option<CompanionDrafter<CudaDflash2<'a>>>, LoadError> {
+    let Some(c) = companion else {
+        return Ok(None);
+    };
+    let mut drafter = CompanionDrafter::tapped(c.another()?, gpu)?;
+    drafter.lookup = None;
+    Ok(Some(drafter))
+}
+
 impl<'a> CudaBackend<'a> {
     /// Uploads `model` to the first CUDA device for sequences of up to
     /// `context` tokens, with the layers that do not fit on the CPU. Fails
@@ -81,6 +100,19 @@ impl<'a> CudaBackend<'a> {
         context: usize,
         placement: Placement,
     ) -> Result<Self, LoadError> {
+        CudaBackend::with_drafter(model, context, placement, None)
+    }
+
+    /// [`CudaBackend::with_placement`] that also drafts with `drafter`, a
+    /// DFlash2 drafter published for the model, on the same device; the
+    /// expert cache leaves room for it.
+    pub fn with_drafter(
+        model: &'a Model<'a>,
+        context: usize,
+        mut placement: Placement,
+        drafter: Option<&'a Dflash2<'a>>,
+    ) -> Result<Self, LoadError> {
+        placement.drafter_bytes += drafter.map_or(0, CudaDflash2::device_bytes);
         let ordinals = match placement.devices.as_slice() {
             [] => vec![0],
             d => d.to_vec(),
@@ -94,9 +126,22 @@ impl<'a> CudaBackend<'a> {
             })
             .collect::<Result<Vec<_>, _>>()
             .map_err(cuda_error)?;
+        let mut loaded = CudaModel::load_with(model, context, placement)?;
+        if let Some(d) = drafter {
+            let taps = d
+                .target_layers()
+                .iter()
+                .map(|&l| Host::visit_after(&loaded, l))
+                .collect::<Option<Vec<_>>>()
+                .ok_or_else(|| LoadError("the drafter was not made for this model".into()))?;
+            Host::set_taps(&mut loaded, taps)?;
+        }
         // slots on other threads share it, see the SAFETY note on Send
         #[allow(clippy::arc_with_non_send_sync)]
-        let gpu = Arc::new(CudaModel::load_with(model, context, placement)?);
+        let gpu = Arc::new(loaded);
+        let companion = drafter
+            .map(|d| CudaDflash2::new(Arc::clone(&gpu), d))
+            .transpose()?;
         let name = match gpu.device_split().as_slice() {
             [_] => names[0].clone(),
             split => names
@@ -118,11 +163,12 @@ impl<'a> CudaBackend<'a> {
         // The drafter's cache comes out of the same memory; finding out here
         // keeps a full device from failing the first request instead.
         drop(gpu.new_mtp_state().map_err(cuda_error)?);
-        let mut decoder = drafter::decoder(&*gpu);
+        let mut decoder = drafter::decoder_with(&*gpu, companion_drafter(&gpu, &companion)?);
         decoder.max_draft = gpu.verify_rows() - 1;
         Ok(CudaBackend {
             max_draft: decoder.max_draft,
             decoder,
+            companion,
             cached: Some(Sequence {
                 state,
                 tokens: Vec::new(),
@@ -190,9 +236,16 @@ impl<'a> CudaBackend<'a> {
                 free >> 20
             )));
         }
-        let mut decoder = drafter::decoder(&*self.gpu);
+        let companion = self
+            .companion
+            .as_ref()
+            .map(CudaDflash2::another)
+            .transpose()?;
+        let mut decoder =
+            drafter::decoder_with(&*self.gpu, companion_drafter(&self.gpu, &companion)?);
         decoder.max_draft = self.max_draft;
         Ok(CudaBackend {
+            companion,
             gpu: Arc::clone(&self.gpu),
             model: self.model,
             decoder,

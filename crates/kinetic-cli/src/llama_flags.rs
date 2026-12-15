@@ -18,6 +18,7 @@ const RENAMED: &[(&str, &str)] = &[
     ("-hf", "--hf-repo"),
     ("-hfr", "--hf-repo"),
     ("-hff", "--hf-file"),
+    ("-md", "--model-draft"),
 ];
 
 /// llama.cpp's spellings of how many layers go to the GPU: zero means the
@@ -95,14 +96,12 @@ const UNSUPPORTED: &[(&[&str], &str)] = &[
     ),
     (
         &[
-            "-md",
-            "--model-draft",
             "--draft",
             "--draft-max",
             "--draft-min",
             "-ngld",
         ],
-        "speculative decoding is automatic and needs no draft model",
+        "speculative decoding is automatic; a drafter published for the model goes in --model-draft",
     ),
     (
         &["-mu", "--model-url"],

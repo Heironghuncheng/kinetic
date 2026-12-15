@@ -2,6 +2,9 @@
 //! values and the target's head run there, and only the candidates of each
 //! row and the rows themselves come back for the selector.
 
+use std::rc::Rc;
+use std::sync::Arc;
+
 use kinetic_cuda::{
     AttentionIo, AttentionParams, AttentionShape, Batch, BlockConv, DeviceBuffer, DeviceMatrix,
     GemvInput, KvCache, KvType, RmsNorm, TopK, MAX_BATCH,
@@ -19,17 +22,22 @@ use crate::{Dflash2, LoadError};
 const ROWS: usize = 64;
 
 /// A [`Dflash2`] drafter whose weights and sequence live on the device of
-/// `model`.
-pub struct CudaDflash2<'g> {
-    model: &'g CudaModel<'g>,
-    host: &'g Dflash2<'g>,
+/// its target. Drafters made with [`CudaDflash2::another`] share the
+/// weights and keep sequences of their own.
+pub struct CudaDflash2<'a> {
+    model: Arc<CudaModel<'a>>,
+    host: &'a Dflash2<'a>,
+    w: Rc<Weights>,
+    caches: Vec<KvCache>,
+    b: Buffers,
+    len: usize,
+}
+
+struct Weights {
     layers: Vec<CudaDraftLayer>,
     fc: DeviceMatrix,
     fc_norm: DeviceBuffer<f32>,
     output_norm: DeviceBuffer<f32>,
-    caches: Vec<KvCache>,
-    b: Buffers,
-    len: usize,
 }
 
 struct CudaDraftLayer {
@@ -155,32 +163,51 @@ impl CudaDraftLayer {
     }
 }
 
-impl<'g> CudaDflash2<'g> {
+impl<'a> CudaDflash2<'a> {
     /// Uploads `host` beside `model`, whose context it covers.
-    pub fn new(model: &'g CudaModel<'g>, host: &'g Dflash2<'g>) -> Result<Self, LoadError> {
+    pub fn new(model: Arc<CudaModel<'a>>, host: &'a Dflash2<'a>) -> Result<Self, LoadError> {
         let gpu = &model.gpu;
         let layers = host
             .layers
             .iter()
             .map(|l| CudaDraftLayer::upload(gpu, l))
             .collect::<Result<Vec<_>, _>>()?;
-        let first = layers
-            .first()
-            .ok_or_else(|| LoadError("a drafter of no layers".into()))?;
-        let slots = first.slots().min(model.context + ROWS);
-        let caches = layers
-            .iter()
-            .map(|l| KvCache::with_types(&gpu.ctx, &l.shape, slots, KvType::F16, KvType::F16))
-            .collect::<kinetic_cuda::Result<Vec<_>>>()
-            .map_err(cuda_error)?;
-        let b = Buffers::new(gpu, host, first, slots, model.n_vocab()).map_err(cuda_error)?;
-        Ok(CudaDflash2 {
-            model,
-            host,
+        if layers.is_empty() {
+            return Err(LoadError("a drafter of no layers".into()));
+        }
+        let w = Rc::new(Weights {
+            layers,
             fc: gpu.matrix(&host.fc).map_err(cuda_error)?,
             fc_norm: gpu.vector(&host.fc_norm).map_err(cuda_error)?,
             output_norm: gpu.vector(&host.output_norm).map_err(cuda_error)?,
-            layers,
+        });
+        CudaDflash2::with_weights(model, host, w).map_err(cuda_error)
+    }
+
+    /// A drafter for another sequence on the same weights.
+    pub fn another(&self) -> Result<Self, LoadError> {
+        let model = Arc::clone(&self.model);
+        CudaDflash2::with_weights(model, self.host, Rc::clone(&self.w)).map_err(cuda_error)
+    }
+
+    fn with_weights(
+        model: Arc<CudaModel<'a>>,
+        host: &'a Dflash2<'a>,
+        w: Rc<Weights>,
+    ) -> kinetic_cuda::Result<Self> {
+        let gpu = &model.gpu;
+        let first = &w.layers[0];
+        let slots = first.slots().min(model.context + ROWS);
+        let caches = w
+            .layers
+            .iter()
+            .map(|l| KvCache::with_types(&gpu.ctx, &l.shape, slots, KvType::F16, KvType::F16))
+            .collect::<kinetic_cuda::Result<Vec<_>>>()?;
+        let b = Buffers::new(gpu, host, first, slots, model.n_vocab())?;
+        Ok(CudaDflash2 {
+            model,
+            host,
+            w,
             caches,
             b,
             len: 0,
@@ -205,25 +232,18 @@ impl<'g> CudaDflash2<'g> {
 
     fn commit_rows(&mut self, features: &[f32]) -> kinetic_cuda::Result<()> {
         let gpu = &self.model.gpu;
-        let (k, stream) = (&gpu.kernels, &gpu.stream);
+        let (k, stream, w) = (&gpu.kernels, &gpu.stream, &*self.w);
         let b = &mut self.b;
-        let n = features.len() / self.fc.cols();
+        let n = features.len() / w.fc.cols();
         let norm = |w| RmsNorm {
             weight: w,
             eps: self.host.eps,
         };
         b.features.upload(k, features, stream)?;
-        k.gemv_rows(
-            &self.fc,
-            self.fc.rows(),
-            &b.features,
-            0..n,
-            &mut b.y,
-            stream,
-        )?;
-        k.rms_norm(&b.y, norm(&self.fc_norm), &mut b.h, 0, n, stream)?;
+        k.gemv_rows(&w.fc, w.fc.rows(), &b.features, 0..n, &mut b.y, stream)?;
+        k.rms_norm(&b.y, norm(&w.fc_norm), &mut b.h, 0, n, stream)?;
         b.batch.set(self.len, &b.positions[..n], stream)?;
-        for (layer, cache) in self.layers.iter().zip(&mut self.caches) {
+        for (layer, cache) in w.layers.iter().zip(&mut self.caches) {
             k.gemv_rows(&layer.k, layer.k.rows(), &b.h, 0..n, &mut b.k, stream)?;
             k.gemv_rows(&layer.v, layer.v.rows(), &b.h, 0..n, &mut b.v, stream)?;
             let io = AttentionIo {
@@ -245,14 +265,14 @@ impl<'g> CudaDflash2<'g> {
     /// those committed and leaves the drafter's normalized output in `b.h`.
     fn backbone(&mut self, x: &[f32]) -> kinetic_cuda::Result<usize> {
         let gpu = &self.model.gpu;
-        let (k, stream) = (&gpu.kernels, &gpu.stream);
+        let (k, stream, w) = (&gpu.kernels, &gpu.stream, &*self.w);
         let b = &mut self.b;
         let (d, eps) = (self.host.d, self.host.eps);
         let n = x.len() / d;
         let norm = |w| RmsNorm { weight: w, eps };
         b.x.copy_range_from(0, x)?;
         b.batch.set(self.len, &b.positions[..n], stream)?;
-        for (l, cache) in self.layers.iter().zip(&mut self.caches) {
+        for (l, cache) in w.layers.iter().zip(&mut self.caches) {
             k.rms_norm(&b.x, norm(&l.attn_norm), &mut b.h, 0, n, stream)?;
             let conv = l.attn_conv.kernel();
             let proj = &l.attn_conv.proj;
@@ -292,14 +312,14 @@ impl<'g> CudaDflash2<'g> {
             k.gemv_rows(&l.down, d, &b.act, 0..n, &mut b.y, stream)?;
             k.block_conv_add(conv, &b.y, &b.coef, &mut b.x, n, stream)?;
         }
-        k.rms_norm(&b.x, norm(&self.output_norm), &mut b.h, 0, n, stream)?;
+        k.rms_norm(&b.x, norm(&w.output_norm), &mut b.h, 0, n, stream)?;
         Ok(n)
     }
 
     fn draft_rows(&mut self, x: &[f32], anchor: u32) -> kinetic_cuda::Result<Vec<(u32, f32)>> {
         let rows = self.backbone(x)?;
         let (d, n, top) = (self.host.d, rows - 1, self.host.candidates());
-        let (model, b) = (self.model, &mut self.b);
+        let (model, b) = (&*self.model, &mut self.b);
         model.queue_rows_head(&b.h, 1..rows, &mut b.folded, &mut b.logits)?;
         let (k, stream) = (&model.gpu.kernels, &model.gpu.stream);
         k.top_k(&b.logits, model.n_vocab(), n, &mut b.top, stream)?;
@@ -379,7 +399,7 @@ impl Companion for CudaDflash2<'_> {
     }
 
     fn commit(&mut self, features: &[f32]) {
-        let width = self.fc.cols();
+        let width = self.w.fc.cols();
         for piece in features.chunks(ROWS * width) {
             self.commit_rows(piece)
                 .unwrap_or_else(|e| panic!("CUDA: {e}"));
