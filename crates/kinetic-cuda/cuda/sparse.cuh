@@ -3,13 +3,13 @@
 #include "common.cuh"
 
 // The indexer of sparse attention (Qwen4): each position's index key is
-// kept as projected; a block of `ratio` positions pools its keys into one,
-// normalized and rotated to the block's first position, once the block is
-// complete. A token scores every complete block it sees with its index
-// heads, sum over heads of relu(q . k) / sqrt(dim), and keeps the `top`
-// best, ties going to the lower block, plus its own incomplete block; while
-// it sees no more than `top`, it keeps them all. The kept blocks become the
-// attention's mask (attention.cuh), one bit per block.
+// kept as projected, with its rotary position; a block of `ratio` positions
+// pools its keys into one, normalized and rotated to the block's first
+// position, once the block is complete. A token scores every complete block
+// it sees with its index heads, sum over heads of relu(q . k) / sqrt(dim),
+// and keeps the `top` best, ties going to the lower block, plus its own
+// incomplete block; while it sees no more than `top`, it keeps them all. The
+// kept blocks become the attention's mask (attention.cuh), one bit per block.
 
 constexpr unsigned INDEX_SELECT_THREADS = 1024;
 // Blocks of positions one score block takes, a warp at a time.
@@ -32,6 +32,11 @@ struct IndexArgs {
     float* scores;
     // Per token, `words` words of one bit per block.
     unsigned* keep;
+    // Per token, its (time, row, column) rotary position, or null when the
+    // batch has none and tokens turn by their position.
+    const unsigned* grid;
+    // The rotary position of every position, three values each.
+    unsigned* positions;
     unsigned heads;
     unsigned dim;
     unsigned rope_dims;
@@ -46,9 +51,9 @@ struct IndexArgs {
     unsigned first;
 };
 
-// RMS norm of one head and the NeoX rotation of its first `rope_dims` values
-// to `pos`; block `dim` threads, thread i holding element i.
-__device__ __forceinline__ float index_head(const IndexArgs& a, float v, float w, unsigned pos) {
+// RMS norm of one head and the NeoX rotation of its first `rope_dims` values,
+// pair j by `at[j % 3]`; block `dim` threads, thread i holding element i.
+__device__ __forceinline__ float index_head(const IndexArgs& a, float v, float w, const unsigned* at) {
     __shared__ float rotated[1024];
     const unsigned i = threadIdx.x;
     v *= (1.0f / sqrtf(block_sum(v * v) / static_cast<float>(a.dim) + a.eps)) * w;
@@ -56,7 +61,7 @@ __device__ __forceinline__ float index_head(const IndexArgs& a, float v, float w
     __syncthreads();
     if (i < a.rope_dims) {
         const unsigned half = a.rope_dims / 2, j = i % half;
-        const float theta = static_cast<float>(pos) *
+        const float theta = static_cast<float>(at[j % 3]) *
                             powf(a.rope_base, -static_cast<float>(2 * j) / static_cast<float>(a.rope_dims));
         float s, c;
         sincosf(theta, &s, &c);
@@ -68,16 +73,19 @@ __device__ __forceinline__ float index_head(const IndexArgs& a, float v, float w
 }
 
 // grid (tokens, heads + 1), block dim: the index queries prepared, and each
-// token's key stored at its position.
+// token's key and rotary position stored at its position.
 extern "C" __global__ void index_prepare(IndexArgs a) {
     const unsigned t = blockIdx.x, h = blockIdx.y, i = threadIdx.x;
     const unsigned pos = a.batch[0] + t;
+    unsigned at[3];
+    for (unsigned c = 0; c < 3; ++c) at[c] = a.grid ? a.grid[3 * t + c] : pos;
     if (h == a.heads) {
         a.keys[static_cast<size_t>(pos) * a.dim + i] = a.k[static_cast<size_t>(t) * a.dim + i];
+        if (i < 3) a.positions[3 * static_cast<size_t>(pos) + i] = at[i];
         return;
     }
     float* q = a.q + (static_cast<size_t>(t) * a.heads + h) * a.dim;
-    q[i] = index_head(a, q[i], a.q_norm[i], pos);
+    q[i] = index_head(a, q[i], a.q_norm[i], at);
 }
 
 // grid tokens, block dim: the pooled key of the block a token completes.
@@ -87,7 +95,8 @@ extern "C" __global__ void index_pool(IndexArgs a) {
     const unsigned b = (pos + 1) / a.ratio - 1, first = b * a.ratio;
     float sum = 0.0f;
     for (unsigned r = 0; r < a.ratio; ++r) sum += a.keys[static_cast<size_t>(first + r) * a.dim + i];
-    const float v = index_head(a, sum / static_cast<float>(a.ratio), a.k_norm[i], first);
+    const unsigned* at = a.positions + 3 * static_cast<size_t>(first);
+    const float v = index_head(a, sum / static_cast<float>(a.ratio), a.k_norm[i], at);
     a.pooled[static_cast<size_t>(b) * a.dim + i] = v;
 }
 

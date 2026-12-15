@@ -82,9 +82,9 @@ impl StreamMix<'_> {
 
 impl Streams<'_> {
     /// Runs the embeddings `x` of `tokens`, one row of `d` per token, from
-    /// position `pos0` through `layers` and returns the streams after the
-    /// last one. With `tap`, the mean of the streams before each layer goes
-    /// to it.
+    /// position `pos0`, or at the rotary positions `grid`, through `layers`
+    /// and returns the streams after the last one. With `tap`, the mean of
+    /// the streams before each layer goes to it.
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn forward(
         &self,
@@ -92,6 +92,7 @@ impl Streams<'_> {
         x: &[f32],
         tokens: &[u32],
         pos0: usize,
+        grid: Option<&[[usize; 3]]>,
         tree: Option<&Tree>,
         states: &mut [MixerState],
         mut tap: Option<&mut Tap>,
@@ -114,25 +115,27 @@ impl Streams<'_> {
             let mixes = self.mixes[i]
                 .as_ref()
                 .expect("every layer but an input has its mixes");
-            self.layer(mixes, layer, &mut wide, pos0, tree, state);
+            self.layer(mixes, layer, &mut wide, pos0, grid, tree, state);
         }
         wide
     }
 
     /// Runs `layer`, whose mixes are `mixes`, on the streams `wide` of
-    /// tokens from position `pos0`.
+    /// tokens from position `pos0`, or at the rotary positions `grid`.
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn layer(
         &self,
         [before_mixer, before_ffn]: &[StreamMix; 2],
         layer: &Layer,
         wide: &mut [f32],
         pos0: usize,
+        grid: Option<&[[usize; 3]]>,
         tree: Option<&Tree>,
         state: &mut MixerState,
     ) {
         let (count, eps) = (self.count, self.eps);
         let (h, w) = before_mixer.mix(wide, count, eps);
-        let y = layer.mixer.forward(&h, pos0, None, tree, state);
+        let y = layer.mixer.forward(&h, pos0, grid, tree, state);
         add(wide, &y, &w, count);
         let (h, w) = before_ffn.mix(wide, count, eps);
         let y = layer.feed_forward(&h, &h, eps);

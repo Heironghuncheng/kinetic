@@ -86,14 +86,14 @@ With `kinetic serve <model> --mmproj <projector>`, chat requests may carry
 images. The projector file names its vision tower in `clip.projector_type`
 (or `clip.vision.projector_type` when it also holds an audio tower):
 
-| Projector type   | Models                          |
-|------------------|---------------------------------|
-| `qwen3vl_merger` | Qwen3.5, Ternary Bonsai 2       |
-| `gemma4v`        | Gemma 4                         |
+| Projector type   | Models                           |
+|------------------|----------------------------------|
+| `qwen3vl_merger` | Qwen3.5, Qwen4, Ternary Bonsai 2 |
+| `gemma4v`        | Gemma 4                          |
 
 When the model runs on a CUDA GPU, images are encoded there too. A prompt with images runs
-on the GPU when every layer of the model is there, and on the CPU
-otherwise. More projectors are [coming](roadmap.md).
+on the GPU when every layer of the model is there, routed experts kept in
+host memory included, and on the CPU otherwise. More projectors are [coming](roadmap.md).
 
 Adding a projector type takes one file in `crates/kinetic-vision/src/`:
 

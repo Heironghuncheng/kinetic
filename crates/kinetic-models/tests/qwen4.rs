@@ -7,6 +7,7 @@ mod inkling_tiny;
 
 use kinetic_gguf::{GgufFile, TensorType, Value};
 use kinetic_models::speculative::argmax;
+use kinetic_models::Input;
 
 use inkling_tiny::{write, Memory, Tensor};
 
@@ -286,6 +287,77 @@ fn prediction_block_matches_the_reference() {
     let mut batch = model.new_mtp_state().unwrap();
     let last = model.mtp_forward(&mut batch, &hidden[..(n - 1) * row], &TOKENS[1..]);
     assert_eq!(last, fed, "a batch of entries differs");
+}
+
+/// Rows of the tiny model's embedding table, as image rows.
+fn embeddings(tokens: &[u32]) -> Vec<f32> {
+    let d = D as usize;
+    tokens
+        .iter()
+        .flat_map(|&t| {
+            (t as usize * d..(t as usize + 1) * d).map(|i| ((i * 3 % 17) as f32 - 8.0) * 0.07)
+        })
+        .collect()
+}
+
+/// An image of one row is its token where the n-gram input hashes it: the
+/// image token, at the position a token would take.
+#[test]
+fn an_image_of_one_row_runs_as_the_image_token() {
+    let file = tiny();
+    let model = kinetic_models::load(&file).unwrap();
+    let want = model
+        .run(&mut model.new_state(), &[3, 7, 1, 10, 9, 11], false)
+        .logits;
+    let row = embeddings(&[10]);
+    let inputs = [
+        Input::Tokens(&[3, 7, 1]),
+        Input::Image {
+            rows: &row,
+            width: 1,
+            height: 1,
+        },
+        Input::Tokens(&[9, 11]),
+    ];
+    let got = model
+        .run_inputs(&mut model.new_state(), &inputs, false)
+        .logits;
+    for (g, w) in got.iter().zip(&want) {
+        assert!((g - w).abs() < 1e-5, "{got:?} against {want:?}");
+    }
+}
+
+/// A prompt with an image gives the same logits in one batch and in one
+/// batch per input, where the sparse layer finds the image's positions
+/// among those it stored, and after rolling a draft back.
+#[test]
+fn an_image_runs_the_same_in_any_batches() {
+    let file = tiny();
+    let model = kinetic_models::load(&file).unwrap();
+    let rows = embeddings(&[4, 8, 2, 6, 1, 3]);
+    let image = Input::Image {
+        rows: &rows,
+        width: 3,
+        height: 2,
+    };
+    let inputs = [Input::Tokens(&[3, 7]), image, Input::Tokens(&[9, 4, 4, 2])];
+    let mut whole = model.new_state();
+    model.run_inputs(&mut whole, &inputs, false);
+    let want = model.run(&mut whole, &[5, 0], true).logits;
+
+    let mut split = model.new_state();
+    for input in inputs {
+        model.run_inputs(&mut split, &[input], false);
+    }
+    model.checkpoint(&mut split);
+    let mut got = model.run(&mut split, &[5, 1, 1], true).logits;
+    got.truncate(VOCAB as usize);
+    model.rollback(&mut split, 1);
+    got.extend(model.run(&mut split, &[0], true).logits);
+    assert_eq!(got.len(), want.len());
+    for (g, w) in got.iter().zip(&want) {
+        assert!((g - w).abs() < 1e-5, "{got:?} against {want:?}");
+    }
 }
 
 /// Loads a real file, every tensor and key read, and runs two tokens.

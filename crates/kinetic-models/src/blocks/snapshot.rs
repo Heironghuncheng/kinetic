@@ -115,6 +115,7 @@ impl Mixer<'_> {
                 s.kv.k.truncate(n);
                 s.kv.v.truncate(n);
                 s.keys.k.truncate(len * a.head_dim);
+                s.grid.truncate(len);
             }
             (Mixer::Parallel(ms), MixerState::Parallel(ss)) => {
                 ms.iter().zip(ss).for_each(|(m, s)| m.truncate(s, len))

@@ -145,6 +145,8 @@ pub struct Model<'a> {
     /// Whether attention takes (time, row, column) rotary positions, which
     /// give an image fewer positions than it has tokens.
     pub(crate) grid_rope: bool,
+    /// The token image rows stand for wherever a layer reads token ids.
+    pub(crate) image_token: u32,
     /// Layer visits whose input hidden states [`Forward::hidden`] carries.
     pub(crate) taps: Vec<usize>,
     /// Built on first use by [`Model::run_top`].
@@ -555,7 +557,6 @@ impl Model<'_> {
         let mut tapped = vec![Vec::new(); self.taps.len()];
         let mut wide = Vec::new();
         if let Some(streams) = &self.streams {
-            assert!(grid.is_none(), "this model takes no images");
             let mut take = |i: usize, mean: &[f32]| tap(&self.taps, i, mean, &mut tapped);
             let taps =
                 (!self.taps.is_empty()).then_some(&mut take as &mut dyn FnMut(usize, &[f32]));
@@ -564,6 +565,7 @@ impl Model<'_> {
                 &x,
                 tokens,
                 pos0,
+                grid,
                 tree,
                 &mut state.layers,
                 taps,

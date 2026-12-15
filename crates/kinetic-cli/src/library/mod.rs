@@ -129,14 +129,17 @@ fn from_groups(groups: Vec<folder::Group>, store: Store) -> Vec<Local> {
     found
 }
 
-/// The projector among `projectors` whose file name shares the longest start
-/// with the model's `stem`, as `gemma-4-E2B-it-mmproj.gguf` does with
-/// `gemma-4-E2B_q4_0-it`; none when no name shares at least 8 characters.
+/// The projector among `projectors` whose file name, past an `mmproj-`
+/// prefix, shares the longest start with the model's `stem`, as
+/// `gemma-4-E2B-it-mmproj.gguf` does with `gemma-4-E2B_q4_0-it` and
+/// `mmproj-Qwen4-35B-A3B-BF16.gguf` with `Qwen4-35B-A3B-Ora-2.6bpw`; none
+/// when no name shares at least 8 characters.
 fn projector_for<'a>(stem: &str, projectors: impl Iterator<Item = &'a PathBuf>) -> Option<PathBuf> {
     let shared = |p: &Path| {
         let name = p
             .file_name()
             .map_or(String::new(), |n| n.to_string_lossy().to_lowercase());
+        let name = name.strip_prefix("mmproj-").unwrap_or(&name);
         name.chars()
             .zip(stem.to_lowercase().chars())
             .take_while(|(a, b)| a == b)
