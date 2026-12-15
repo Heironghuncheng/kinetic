@@ -179,6 +179,11 @@ impl Segments {
 }
 
 impl VulkanOffload<'_> {
+    /// Whether the CPU runs the experts of physical layer `l`.
+    pub(super) fn on_host(&self, l: usize) -> bool {
+        self.host.get(l).is_some_and(Option::is_some)
+    }
+
     /// Runs the part of a pass of `n` tokens before its last cut: each
     /// segment, then the experts of its layer on the CPU.
     pub fn run(

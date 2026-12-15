@@ -44,6 +44,7 @@ mod context;
 mod delta_net;
 mod depth;
 mod device;
+mod draft;
 mod driver;
 mod error;
 mod exchange;
@@ -59,26 +60,33 @@ mod memory;
 mod module;
 mod moe;
 mod norm;
+mod paged;
 pub mod peer;
 mod pinned;
 mod relative;
 mod short_conv;
+mod sparse;
 mod ssm;
 mod stream;
+mod streams;
 mod vision;
 
 pub use argmax::Argmax;
-pub use attention::{AttentionIo, AttentionParams, AttentionShape, KvCache, KvType};
+pub use attention::{
+    kept_chunks, AttentionIo, AttentionParams, AttentionShape, KeepMask, KvCache, KvType, Paged,
+    PAGED_QUERIES,
+};
 pub use batch::Batch;
 pub use context::{peer_access_allowed, Context};
 pub use delta_net::{DeltaIo, DeltaParams, DeltaShape, DeltaState, Flow, HostState};
 pub use depth::DEPTH_MAX_STATES;
 pub use device::{driver_version, Device, DeviceInfo};
+pub use draft::{BlockConv, TopK, TOP_K_MAX};
 pub use error::{Error, Result};
 pub use exchange::{Courier, Exchange, Mailbox, EXCHANGE_BLOCKS};
 pub use fold::ValueHeads;
 pub use gemv::{DeviceMatrix, GemvInput, MAX_BATCH};
-pub use graph::Graph;
+pub use graph::{capturing, Graph};
 pub use kernels::Kernels;
 pub use memory::{DeviceBuffer, DeviceCopy};
 pub use module::{Function, LaunchConfig, Module};
@@ -88,9 +96,12 @@ pub use moe::{
     ROUTE_MAX_EXPERTS,
 };
 pub use norm::{AddNorm, RmsNorm};
+pub use paged::{Moves, PagedKv, NOT_STAGED};
 pub use pinned::PinnedBuffer;
 pub use relative::{RelIo, RelShape, RelWeights};
 pub use short_conv::ConvState;
+pub use sparse::{index_scores_len, IndexIo, IndexKeys, IndexShape};
 pub use ssm::{SsmParams, SsmShape, SsmState};
 pub use stream::{Event, Stream};
+pub use streams::{NgramIo, NgramRing, StreamShape};
 pub use vision::VisionKernels;

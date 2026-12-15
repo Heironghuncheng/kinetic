@@ -160,17 +160,131 @@ kinetic verify-receipt answer.json
 receipt:   LFM3-1.7B-Q4_K_M.gguf, 15 prompt and 18 output tokens, seed 42, made on cpu-x86_64-avx2 by Kinetic 0.1.0 (build 378534cb64f30a15)
 signature: valid, public key 8e79e51c11472a6cffd70635753a7cce14c4335e1f18435459c3ebb35b3f720b
 model:     LFM3-1.7B-Q4_K_M.gguf matches (BLAKE3 f4240740be2392a2)
-rerun:     identical, 18 of 18 output tokens on cpu-x86_64-avx2 (BLAKE3 7bd0632303b6fcbd)
+one pass:  identical, 18 of 18 output tokens on cpu-x86_64-avx2 (BLAKE3 7bd0632303b6fcbd)
 ```
 
 `verify-receipt` checks the token hashes and the signature, hashes the model
 file (or takes the hash from the cache) and refuses a file that is not the
-receipt's, then reruns the recorded prompt tokens with the recorded
-settings on one slot with RAD-1 drafting, Warm Start, Zero Wait and Convoy
-off: the plainest way Kinetic can decode. It prints `identical`, or the
-first output token that differs together with what differs between the two
-runs. `--model` points at the model when it moved, and `--device` reruns
-elsewhere.
+receipt's. Then it checks the output on one slot with Warm Start, Zero Wait
+and Convoy off. `--model` points at the model when it moved, and `--device`
+checks elsewhere.
+
+### In one pass
+
+Decoding runs the model once per token, so rerunning a receipt token by
+token takes as long as writing the answer did. `verify-receipt` instead
+runs the recorded prompt as a request does, then feeds the recorded output
+tokens as drafts, the way RAD-1 verifies its own: a pass of the model takes
+as many of them as a pass verifies of a draft (16 rows), and the receipt's
+sampler, replayed from its settings and seed, chooses the token after each
+row in order. Where its choice is not the receipt's token, the check stops
+and reports that position, as a rerun would. A grammar or
+`response_format` is replayed the same way, since drafting already holds a
+pass of drafts to one.
+
+This gives the rerun's answer, not an approximation of it. RAD-1 is
+lossless: every row of a pass of drafts is computed as decoding computes
+that token alone (the CPU's matrix kernels give each row the same bits
+whatever the batch, and recurrent layers run a pass of drafts token by
+token), and the sampler draws one random number per token in the same
+order either way. `tests/receipt.rs` checks the first claim bit for bit,
+comparing every logit of 48 decoded rows with the same rows run in passes
+of 16, and checks that one-pass checks and reruns report the same first
+difference on edited receipts.
+
+| 500-token answer, CPU only | one pass | `--rerun` |
+|---|---|---|
+| LFM3-1.7B Q4_K_M, greedy | 4.5 s | 17.4 s |
+| LFM3-1.7B Q4_K_M, temperature 0.8, top-k 40, top-p 0.9, repeat penalty 1.1 | 6.7 s | 20.5 s |
+| Qwen3-0.6B Q8_0, the same sampling | 4.9 s | 19.0 s |
+
+The times are of the whole command, loading the model included, one run
+each; both checks gave the same verdict on every receipt, and the same
+first difference on each with one output token changed.
+
+`--rerun` reruns the request token by token with drafting off instead, the
+plainest way Kinetic can decode: a second opinion that does not lean on
+RAD-1 being lossless. Nothing falls back to it on its own: every request a
+receipt can record, sampled, greedy or held to a grammar, goes through the
+same drafting path while it is generated, so it can be checked in one pass.
+Two things change only the speed: a backend whose drafting is off (a server
+started with `--off rad-1`) checks one token per pass, and a receipt made
+with LoRA adapters is refused by both checks, as before.
+
+### Across devices
+
+Bits differ between device classes, so an exact check across them is
+impossible. When the receipt's device class is not this one, or when
+`--any-device` asks, `verify-receipt` runs the same pass on this device and
+judges each recorded token by margin, taking the receipt's tokens as given:
+
+```text
+across:    consistent, 492 of 500 output tokens chosen as recorded on cpu-x86_64-avx2, 8 near ties at positions 46, 52, 109, 256, 285, 309, 321, 408 (margin 0.142 nat), tolerance 0.5 nat
+note:      the device class differs: cuda-sm86 in the receipt, cpu-x86_64-avx2 here
+```
+
+- A **greedy** token must be the local argmax, or its logit must be within
+  twice the tolerance of the highest: the margin is half the gap, the
+  difference each logit would need.
+- A **sampled** token is judged with the random number the receipt's seed
+  gives at its position (the generator is replayed token by token, as
+  sampling drew it). It must be a candidate after top-k, top-p, min-p and
+  the rest, and the draw must land on it. When the logits here land the
+  draw on another token, the margin is the smallest change of each logit
+  that makes the recorded token a candidate and moves its slot under the
+  draw; tokens at the edge of the candidates may count as in or out.
+- A token whose margin is within the tolerance is a **near tie**, not a
+  failure: the logits here put the draw on a boundary that a difference in
+  rounding can cross. A token past it is **inconsistent**, and the check
+  stops there:
+
+```text
+across:    inconsistent at output token 250: the receipt has 9721 "related", here 9720 " cities" is chosen, and the receipt's token needs logits 11.364 nat apart to be chosen, past the tolerance of 0.5 nat
+```
+
+The tolerance (`--tolerance`, in nats per logit) defaults to 0.5. Between
+the CPU and CUDA, on LFM3-1.7B Q4_K_M and Qwen3-0.6B Q8_0 with 500-token
+answers each way, greedy and sampled, the widest margin of an honest token
+was 0.26 nat, and 2 to 9 percent of the tokens were near ties (more when
+sampled, where any slot edge can be crossed, than greedy, where only a
+close second can). A single token changed by hand needed 4.3 to 11.9 nat.
+0.5 leaves about twice the widest honest margin. Other models,
+quantizations and devices may differ more: check a few honest receipts
+with a wide `--tolerance` to see their margins before relying on a lower
+one. On a receipt from the same device class the logits are the same, so
+every token is chosen as recorded.
+
+Judging uses the whole logits of each row, so a pass returns them all; it
+runs the passes of drafts, not a token at a time. Margins of typical-p
+sampling can come out a few times too wide, since its cut is not the
+likeliest tokens, and XTC and Mirostat, whose draws depend on more than
+one random number, are judged by sampling again from the logits moved in
+the ways that favour the recorded token most, which can overstate a margin
+more.
+
+On the receipt's device class with another build or other load settings,
+the exact check runs first; if it differs, the check across devices runs
+too, and its verdict is the one that counts.
+
+### What a check across devices proves
+
+It is evidence, not proof. A consistent verdict says that every recorded
+token is what this model file chooses here, or would choose were each
+logit off by at most the tolerance, so a server that ran another model, a
+cheaper quantization, another prompt or another seed is very unlikely to
+pass over hundreds of tokens. It cannot rule out a substitution within the
+tolerance: at a near tie, either token passes, and someone who controls
+the sampling could steer such positions. Lower tolerances catch more and
+flag more honest receipts as inconsistent.
+
+Other work checks inference across hardware differently. TOPLOC (Prime
+Intellect, 2025) commits to hashes of a model's last hidden activations
+while it generates and checks them within a tolerance on recomputation, so
+it also covers what happens inside the model, at the cost of extra data in
+the proof. Kinetic's check needs nothing beyond the receipt: it judges the
+sampled tokens against the logits it computes. Batch-invariant inference
+(Thinking Machines, 2025) is what makes the exact check possible within a
+device class.
 
 ## Signing
 
@@ -188,7 +302,7 @@ says who made the receipt if you know that key is theirs.
 
 ## What a receipt proves, and what it does not
 
-A receipt that verifies as identical proves that this model file, run by
+A receipt that checks as identical proves that this model file, run by
 this build on this device class with these settings, turns these prompt
 tokens into these output tokens. Anyone with the same file and build can
 check it, on any machine of the same class, without trusting the server
@@ -196,17 +310,17 @@ that made it.
 
 It does not prove:
 
-- **Anything across device classes.** The CPU, CUDA and Vulkan paths sum in
-  different orders, so they round differently; bits are promised only
-  within one class and one build. A receipt from a GPU reruns on the same
-  compute capability (sm_86 to sm_86). `verify-receipt` says so when the
-  class or build differs, and a difference then is expected rather than a
-  bug. Different CPU core counts are fine: threads split rows, not sums.
+- **Anything exact across device classes.** The CPU, CUDA and Vulkan paths
+  sum in different orders, so they round differently; bits are promised
+  only within one class and one build. A receipt from a GPU checks exactly
+  on the same compute capability (sm_86 to sm_86). Elsewhere
+  `verify-receipt` judges it by margin, which is
+  [evidence, not proof](#what-a-check-across-devices-proves). Different CPU core counts are fine: threads split rows, not sums.
   On Vulkan the driver compiles the shaders, so a different driver version
   may round differently too.
 - **That the answer is correct.** A receipt pins how an answer was made,
   not whether it is true.
-- **That the server ran the receipt's model**, unless you rerun it. A
+- **That the server ran the receipt's model**, unless you check it. A
   receipt is a claim until `verify-receipt` reproduces it; a signature only
   shows who made the claim.
 - **Images.** Requests with images cannot have a receipt yet.

@@ -6,7 +6,9 @@
 //! the device class, the prompt tokens and the sampling settings. Bits are
 //! promised for the same build on the same device class, not across them.
 
+pub(crate) mod api;
 mod file_hash;
+mod verify;
 
 use std::hash::BuildHasher;
 use std::path::{Path, PathBuf};
@@ -18,6 +20,7 @@ use serde_json::{Map, Value};
 use crate::{Completion, Request, Sampling};
 
 pub use file_hash::blake3_hex;
+pub use verify::{check, Check, Difference, NearTie, Verdict, FARTHEST, TOLERANCE};
 
 /// The receipt format this build writes.
 pub const FORMAT: u32 = 1;
@@ -26,7 +29,8 @@ pub const FORMAT: u32 = 1;
 /// runs on and, optionally, a key to sign with.
 pub struct Receipts {
     model: PathBuf,
-    device: Device,
+    /// The device the model runs on.
+    pub device: Device,
     key: Option<[u8; 32]>,
     model_file: OnceLock<Result<ModelFile, String>>,
 }
@@ -47,6 +51,13 @@ impl Receipts {
         self
     }
 
+    /// The model file, hashed once.
+    pub fn model_file(&self) -> Result<ModelFile, String> {
+        self.model_file
+            .get_or_init(|| ModelFile::read(&self.model))
+            .clone()
+    }
+
     /// The receipt for `c`, generated for `request` from `input` (the chat
     /// messages or the prompt text). `constraint` is the `grammar` or
     /// `response_format` the output was held to, as the API takes it.
@@ -61,10 +72,7 @@ impl Receipts {
             .sampling
             .seed
             .ok_or("a receipt needs a seed; the request had none")?;
-        let model = self
-            .model_file
-            .get_or_init(|| ModelFile::read(&self.model))
-            .clone()?;
+        let model = self.model_file()?;
         let mut receipt = Receipt {
             receipt: FORMAT,
             kinetic: Build::current().clone(),

@@ -10,6 +10,7 @@
 mod api;
 mod backend;
 mod base64;
+mod console;
 mod constrained;
 mod cpu;
 #[cfg(feature = "cuda")]
@@ -17,6 +18,8 @@ mod cuda;
 mod drafter;
 mod embeddings;
 mod engine;
+mod follow;
+mod hearing;
 mod http;
 mod llama;
 mod logprobs;
@@ -35,11 +38,13 @@ mod tool_grammar;
 mod vulkan;
 
 pub use backend::{Backend, Job, PromptImage, Timings};
+pub use console::{Place, Seen, Step, Watch};
 pub use cpu::CpuBackend;
 #[cfg(feature = "cuda")]
 pub use cuda::CudaBackend;
 pub use embeddings::Embeddings;
 pub use engine::{Completion, Engine, Finish, Prompt, Request, RequestError};
+pub use follow::Follow;
 pub use kinetic_models::speculative::{Logprobs, Sampler, Sampling, TokenLogprob};
 pub use model_info::ModelInfo;
 pub use receipt::{Receipt, Receipts};

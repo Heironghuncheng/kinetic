@@ -134,13 +134,13 @@ fn quantized(
     if block == 32 {
         let mut ds = DeviceBuffer::<f32>::new(&g.ctx, x.len() / 16).unwrap();
         g.kernels
-            .quantize_q8(&xs, x.len(), &mut qs, &mut ds, &g.stream)
+            .quantize_q8(&xs, 0..x.len(), &mut qs, &mut ds, &g.stream)
             .unwrap();
         return (qs, ds);
     }
     let mut ds = DeviceBuffer::<f32>::new(&g.ctx, x.len() / Q8K_BLOCK).unwrap();
     g.kernels
-        .quantize_q8k(&xs, x.len() / cols, cols, &mut qs, &mut ds, &g.stream)
+        .quantize_q8k(&xs, 0..x.len() / cols, cols, &mut qs, &mut ds, &g.stream)
         .unwrap();
     (qs, ds)
 }

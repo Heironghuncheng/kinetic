@@ -17,7 +17,8 @@ pub(super) enum Place {
     Unused,
     /// In this slot of the cache.
     Device(u32),
-    /// In this transit slot, for this batch only.
+    /// At this transit position of the layer, for this batch only: a slot
+    /// of its own, or with `streams` a position in the ring.
     Transit(u32),
     Host,
 }
@@ -25,7 +26,12 @@ pub(super) enum Place {
 /// Fewest tokens of a batch an expert must have to be copied to the device
 /// while its layer waits; with fewer the host runs it, since the copy and
 /// the product on the device take longer.
-const COPY_FROM: usize = 4;
+pub(super) const COPY_FROM: usize = 4;
+
+/// Most experts of a lent layer staged at once while the host waits for
+/// the device, so that it does not stay staging long after the device is
+/// ready.
+const WAIT_STAGING: usize = 4;
 
 /// Most experts one layer adds to the queue of copies into the cache, so
 /// that a layer of rare experts does not evict common ones at once.
@@ -37,10 +43,15 @@ impl Offload<'_> {
     /// it may take or else into a transit slot. Experts the host runs that
     /// are used more than one the cache holds are queued to be copied into
     /// it later. Counts the picks. The copies are queued on the main stream.
+    ///
+    /// With `streams`, experts not in the cache come through the ring, or
+    /// were copied ahead into it, and those used more than one the cache
+    /// holds stay in it.
     pub(super) fn route(
         &mut self,
         l: usize,
         picks: &[Pick],
+        streams: bool,
         gpu: &Gpu,
     ) -> kinetic_cuda::Result<Vec<Place>> {
         let n_exp = self.n_experts();
@@ -61,6 +72,9 @@ impl Offload<'_> {
         if l == 0 {
             self.stats.tokens += (picks.len() / self.moes[0].n_used) as u64;
         }
+        let last = picks.len().saturating_sub(self.moes[l].n_used);
+        self.latest[l].clear();
+        self.latest[l].extend(picks[last..].iter().map(|p| p.expert));
         self.stats.picks += picks.len() as u64;
         self.stats.used += used.len() as u64;
         self.stats.predicted_used += used
@@ -80,6 +94,9 @@ impl Offload<'_> {
         });
         if waiting {
             self.stage_all()?;
+        }
+        if streams {
+            self.ring_layer(l, &tokens_of, gpu)?;
         }
         let mut place = vec![Place::Unused; n_exp];
         let mut cold = Vec::new();
@@ -102,14 +119,26 @@ impl Offload<'_> {
         let mut host_time = 0.0;
         let mut loads = Vec::new();
         let mut transit = 0;
+        let mut streamed = Vec::new();
+        let mut pushed = 0;
         let mut admitted = 0;
         for e in cold {
+            if let Some(at) = self.ring.ahead(l, e) {
+                streamed.push((e, at));
+                place[e] = Place::Transit(at);
+                continue;
+            }
             let host = self.costs.host(bytes, tokens_of[e]);
             let copy = self.costs.copy(bytes);
             let pending = self.cache.slot(l, e).is_some();
             let few = tokens_of[e] < COPY_FROM;
             let target = if pending || few || host < copy {
                 Place::Host
+            } else if streams {
+                let at = self.ring.push(l, e);
+                streamed.push((e, at));
+                pushed += 1;
+                Place::Transit(at)
             } else if let Some(slot) = self.cache.admit(l, e, uses, uses(l, e), false) {
                 self.cache.protect(l, slot);
                 Place::Device(slot)
@@ -121,11 +150,15 @@ impl Offload<'_> {
             };
             place[e] = target;
             if target != Place::Host {
-                loads.push((e, target));
+                if !streams {
+                    loads.push((e, target));
+                }
                 continue;
             }
             host_time += host;
-            let room = admitted < ADMITTED_PER_LAYER && self.admissions.len() < PREFETCH_STAGING;
+            let room = !streams
+                && admitted < ADMITTED_PER_LAYER
+                && self.admissions.len() < PREFETCH_STAGING;
             if !pending && room {
                 if let Some(slot) = self.cache.admit(l, e, uses, uses(l, e), true) {
                     self.admissions.push_back((l, e, slot));
@@ -141,15 +174,35 @@ impl Offload<'_> {
         let host_experts = place.iter().filter(|p| **p == Place::Host).count();
         self.stats.host_experts += host_experts as u64;
         self.stats.host_bytes += (host_experts * bytes) as u64;
-        self.stats.loaded += loads.len() as u64;
-        self.stats.loaded_bytes += (loads.len() * bytes) as u64;
+        self.stats.loaded += (loads.len() + pushed) as u64;
+        self.stats.loaded_bytes += ((loads.len() + pushed) * bytes) as u64;
+        for (e, at) in streamed {
+            self.keep_streamed(l, e, at);
+        }
+        let start = Instant::now();
         self.load(l, &loads, gpu)?;
+        self.stats.load_seconds += start.elapsed().as_secs_f64();
         Ok(place)
+    }
+
+    /// Gives expert `e` of layer `l`, streamed through ring position `at`,
+    /// a cache slot if it is used more than an expert the cache holds.
+    fn keep_streamed(&mut self, l: usize, e: usize, at: u32) {
+        if self.cache.slot(l, e).is_some() {
+            return;
+        }
+        let n_exp = self.n_experts();
+        let usage = &self.usage;
+        let uses = |layer: usize, x: usize| usage[layer * n_exp + x];
+        if let Some(slot) = self.cache.admit(l, e, uses, uses(l, e), false) {
+            self.cache.protect(l, slot);
+            self.ring.keep(at, slot);
+        }
     }
 
     /// Copies `loads`, experts of layer `l` and their cache or transit
     /// slots, on the main stream, staging a round of them at a time in
-    /// parallel.
+    /// parallel. The ring then waits for products reading transit slots.
     pub(super) fn load(
         &mut self,
         l: usize,
@@ -176,7 +229,10 @@ impl Offload<'_> {
                 let at = (side * half + i) * region;
                 let (dst, start) = match target {
                     Place::Device(slot) => (&mut self.arenas[pool], slot as usize * slot_bytes),
-                    Place::Transit(slot) => (&mut self.transit, slot as usize * region),
+                    Place::Transit(slot) => {
+                        self.ring.mark_dirty();
+                        (&mut self.transit, slot as usize * region)
+                    }
                     Place::Unused | Place::Host => unreachable!("loads go to the device"),
                 };
                 // SAFETY: this half of the staging is rewritten only after
@@ -222,15 +278,18 @@ impl Offload<'_> {
         }
         let start = Instant::now();
         let outputs = super::run_host(&self.moes[l], h, jobs);
-        self.costs
-            .observe_host(self.expected_host, start.elapsed().as_secs_f64());
+        let seconds = start.elapsed().as_secs_f64();
+        self.costs.observe_host(self.expected_host, seconds);
+        self.stats.host_seconds += seconds;
         outputs
     }
 
-    /// Waits for `ready`, meanwhile staging queued copies into the cache.
+    /// Waits for `ready`, meanwhile staging the copies ahead into the ring,
+    /// then queued copies into the cache.
     pub fn wait(&mut self, ready: &Event) -> kinetic_cuda::Result<()> {
         while !ready.is_done()? {
-            if !self.stage_next()? {
+            let staged = self.stage_ring(usize::MAX)? || self.stage_lent(None, WAIT_STAGING)?;
+            if !staged && !self.stage_next()? {
                 return ready.synchronize();
             }
         }

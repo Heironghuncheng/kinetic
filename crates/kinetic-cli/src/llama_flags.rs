@@ -19,6 +19,7 @@ const RENAMED: &[(&str, &str)] = &[
     ("-hfr", "--hf-repo"),
     ("-hff", "--hf-file"),
     ("-sm", "--split-mode"),
+    ("-md", "--model-draft"),
 ];
 
 /// llama.cpp's spellings of how many layers go to the GPU: zero means the
@@ -94,14 +95,12 @@ const UNSUPPORTED: &[(&[&str], &str)] = &[
     ),
     (
         &[
-            "-md",
-            "--model-draft",
             "--draft",
             "--draft-max",
             "--draft-min",
             "-ngld",
         ],
-        "speculative decoding is automatic and needs no draft model",
+        "speculative decoding is automatic; a drafter published for the model goes in --model-draft",
     ),
     (
         &["-mu", "--model-url"],
@@ -110,10 +109,6 @@ const UNSUPPORTED: &[(&[&str], &str)] = &[
     (
         &["-f", "--file"],
         "pipe the prompt in: kinetic run <model> < prompt.txt",
-    ),
-    (
-        &["--image"],
-        "send images to the server: kinetic serve <model> --mmproj <projector>",
     ),
     (
         &["--control-vector", "--control-vector-scaled"],

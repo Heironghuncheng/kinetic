@@ -2,7 +2,6 @@ use std::rc::Rc;
 
 use crate::context::Context;
 use crate::error::{Error, Result};
-use crate::gemv::MAX_BATCH;
 use crate::memory::DeviceBuffer;
 use crate::stream::Stream;
 
@@ -15,9 +14,8 @@ use crate::stream::Stream;
 /// position for every token after the ids, for models whose rotary pairs
 /// turn by those in turn.
 ///
-/// After room for all of that, it keeps the position of every
-/// [`MAX_BATCH`]-th token, so that kernels may take the batch a step of that
-/// many tokens at a time ([`Batch::step_ptr`]).
+/// After room for all of that, it keeps the position of every token, so
+/// that kernels may take the batch from any token on ([`Batch::step_ptr`]).
 pub struct Batch {
     device: DeviceBuffer<u32>,
     host: Vec<u32>,
@@ -31,10 +29,7 @@ impl Batch {
     /// Room for `capacity` tokens.
     pub fn new(ctx: &Rc<Context>, capacity: usize) -> Result<Batch> {
         Ok(Batch {
-            device: DeviceBuffer::new(
-                ctx,
-                Batch::steps_at(capacity) + capacity.div_ceil(MAX_BATCH),
-            )?,
+            device: DeviceBuffer::new(ctx, Batch::steps_at(capacity) + capacity)?,
             host: vec![0],
             capacity,
             grid_shift: None,
@@ -67,13 +62,19 @@ impl Batch {
     }
 
     /// Queues the upload of embedding rows at position `pos` on, each with
-    /// its (time, row, column) rotary position, on `stream`. Needs
-    /// [`Batch::use_grid`].
-    pub fn set_grid(&mut self, pos: usize, grid: &[[u32; 3]], stream: &Stream) -> Result<()> {
+    /// its (time, row, column) rotary position and standing for `token`, on
+    /// `stream`. Needs [`Batch::use_grid`].
+    pub fn set_grid(
+        &mut self,
+        pos: usize,
+        token: u32,
+        grid: &[[u32; 3]],
+        stream: &Stream,
+    ) -> Result<()> {
         if self.grid_shift.is_none() {
             return Err(Error::Shape("grid positions in a plain batch".into()));
         }
-        let ids = vec![0; grid.len()];
+        let ids = vec![token; grid.len()];
         self.fill(pos, &ids, grid.iter().copied(), stream)
     }
 
@@ -100,9 +101,7 @@ impl Batch {
         // SAFETY: `host` and `steps` are ordinary pageable memory, which the
         // driver stages before returning, so they may change right after.
         unsafe { self.device.copy_range_from_async(0, &self.host, stream) }?;
-        let steps: Vec<u32> = (0..tokens.len().div_ceil(MAX_BATCH))
-            .map(|i| (pos + i * MAX_BATCH) as u32)
-            .collect();
+        let steps: Vec<u32> = (pos..pos + tokens.len()).map(|p| p as u32).collect();
         if steps.is_empty() {
             return Ok(());
         }
@@ -113,7 +112,7 @@ impl Batch {
         }
     }
 
-    /// Where the positions of the steps start, in words.
+    /// Where the position of every token starts, in words.
     fn steps_at(capacity: usize) -> usize {
         4 * capacity + 1
     }
@@ -137,9 +136,10 @@ impl Batch {
         self.grid_shift = src.grid_shift;
         self.device
             .copy_from_device(0, &src.device, 0..len, stream)?;
-        // the steps after the first, which kernels taking the batch a step
-        // at a time read, sit after the room for all tokens of each batch
-        let steps = src.len().div_ceil(MAX_BATCH);
+        // the positions of the tokens after the first, which kernels taking
+        // the batch from a later token read, sit after the room for all
+        // tokens of each batch
+        let steps = src.len();
         if steps < 2 {
             return Ok(());
         }
@@ -164,6 +164,11 @@ impl Batch {
         self.len() == 0
     }
 
+    /// The token ids last set.
+    pub fn tokens(&self) -> &[u32] {
+        &self.host[1..1 + self.len()]
+    }
+
     /// Position of the first token.
     pub fn pos(&self) -> usize {
         self.host[0] as usize
@@ -173,12 +178,11 @@ impl Batch {
         self.device.device_ptr()
     }
 
-    /// The batch from token `first` on, a multiple of [`MAX_BATCH`], as
-    /// kernels that read only the position see it: a pointer to that
-    /// token's position.
+    /// The batch from token `first` on, as kernels that read only the
+    /// position see it: a pointer to that token's position.
     pub(crate) fn step_ptr(&self, first: usize) -> u64 {
-        debug_assert!(first.is_multiple_of(MAX_BATCH) && first < self.len());
-        let word = Batch::steps_at(self.capacity) + first / MAX_BATCH;
+        debug_assert!(first < self.len());
+        let word = Batch::steps_at(self.capacity) + first;
         self.device.device_ptr() + 4 * word as u64
     }
 

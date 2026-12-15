@@ -519,3 +519,57 @@ fn metrics_and_slots() {
     assert!(used["params"]["n_predict"].is_number(), "{used}");
     assert!(used["next_token"][0]["n_remain"].is_number(), "{used}");
 }
+
+fn get(path: &str) -> ureq::Response {
+    ureq::get(&format!("{}{path}", base())).call().unwrap()
+}
+
+#[test]
+#[ignore = "needs KINETIC_TEST_GGUF"]
+fn console_page_and_data() {
+    let page = get("/console");
+    assert_eq!(page.get_url(), format!("{}/console/", base()));
+    assert_eq!(page.content_type(), "text/html");
+    assert!(page.into_string().unwrap().contains("/console/model"));
+    assert_eq!(get("/console/kinetic.svg").content_type(), "image/svg+xml");
+    assert_eq!(
+        get("/console/fonts/manrope.woff2").content_type(),
+        "font/woff2"
+    );
+
+    let model: Value = get("/console/model").into_json().unwrap();
+    assert_eq!(model["name"], "test-model");
+    assert_eq!(model["context"], 4096);
+    let layers = model["layers"].as_array().unwrap();
+    assert!(!layers.is_empty());
+    let mut bytes = 0;
+    for t in layers
+        .iter()
+        .flat_map(|l| l["blocks"].as_array().unwrap())
+        .chain(model["globals"].as_array().unwrap())
+    {
+        assert_eq!(t["place"], "ram", "{t}");
+        bytes += t["bytes"].as_u64().unwrap();
+    }
+    for e in layers.iter().filter_map(|l| l.get("experts")) {
+        let count = e["count"].as_u64().unwrap();
+        assert_eq!(e["place"].as_str().unwrap(), "r".repeat(count as usize));
+        bytes += e["bytes"].as_u64().unwrap() * count;
+    }
+    let file = std::fs::metadata(std::env::var("KINETIC_TEST_GGUF").unwrap()).unwrap();
+    assert!(bytes <= model["bytes"].as_u64().unwrap());
+    assert!(model["bytes"].as_u64().unwrap() <= file.len());
+
+    chat(question("Say hi."));
+    let stats: Value = get("/console/stats").into_json().unwrap();
+    assert!(stats["slots"].as_u64().unwrap() >= 1);
+    assert!(stats["reused_tokens"].is_u64());
+    assert!(stats.get("hit_rate").is_none());
+    let requests: Value = get("/console/requests").into_json().unwrap();
+    // other tests share the server, so the newest request may be theirs
+    let chats = requests.as_array().unwrap().iter();
+    let chat = chats
+        .filter(|r| r["endpoint"] == "chat")
+        .find(|r| r["output"].as_u64() > Some(0));
+    assert!(chat.is_some(), "{requests}");
+}

@@ -3,6 +3,7 @@
 mod ahead;
 mod attach;
 mod bench;
+mod browser;
 mod chat;
 mod compare;
 mod config;
@@ -38,10 +39,15 @@ use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
 use clap::{Args, Parser, Subcommand, ValueEnum};
+use kinetic_audio::AudioEncoder;
 use kinetic_gguf::{Gguf, GgufFile, TensorSource};
 use kinetic_models::lora::{Adapted, Adapter};
+use kinetic_models::speculative::{companion_taps, find_companion, load_companion};
 use kinetic_models::warm::{self, Warm};
+#[cfg(feature = "cuda")]
+use kinetic_models::Dflash2;
 use kinetic_models::{Embedder, Model, RopeScaling, ScalingKind};
+use kinetic_server::receipt::Check;
 use kinetic_server::{Backend, CpuBackend, Embeddings, Engine, Request, Sampling};
 use kinetic_vision::VisionEncoder;
 
@@ -95,8 +101,19 @@ enum Command {
         )]
         prompt_flag: Option<String>,
         /// Write a receipt that reproduces the answer to FILE
-        #[arg(long, value_name = "FILE")]
+        #[arg(long, value_name = "FILE", conflicts_with_all = ["image", "audio"])]
         receipt: Option<PathBuf>,
+        /// Projector of a multimodal model, for images and sound [default:
+        /// the one stored with the model]
+        #[arg(long, value_name = "FILE")]
+        mmproj: Option<PathBuf>,
+        /// An image for the prompt, placed before its text; repeat for more
+        #[arg(long, value_name = "FILE")]
+        image: Vec<PathBuf>,
+        /// A WAV file for the prompt, placed before its text and after any
+        /// images; repeat for more
+        #[arg(long, value_name = "FILE")]
+        audio: Vec<PathBuf>,
         #[command(flatten)]
         gen: GenArgs,
     },
@@ -104,8 +121,8 @@ enum Command {
     Chat {
         #[command(flatten)]
         model: ModelArg,
-        /// Vision projector of a multimodal model [default: the one stored
-        /// with the model]
+        /// Projector of a multimodal model, for images and sound [default:
+        /// the one stored with the model]
         #[arg(long, value_name = "FILE")]
         mmproj: Option<PathBuf>,
         #[command(flatten)]
@@ -124,7 +141,8 @@ enum Command {
         /// Listen on Ollama's port, so apps made for Ollama work unchanged
         #[arg(long)]
         ollama: bool,
-        /// Vision projector of a multimodal model, so requests may carry images
+        /// Projector of a multimodal model, so requests may carry images and,
+        /// with an audio tower, sound
         #[arg(long, value_name = "FILE")]
         mmproj: Option<PathBuf>,
         /// Requests answered at once [default: as many as half the free
@@ -137,6 +155,9 @@ enum Command {
         /// Require `Authorization: Bearer KEY` on every route but /health
         #[arg(long, value_name = "KEY")]
         api_key: Option<String>,
+        /// Open the console in the browser once the server is listening
+        #[arg(long)]
+        open: bool,
         #[command(flatten)]
         runtime: RuntimeArgs,
     },
@@ -224,19 +245,31 @@ enum Command {
         /// The .ktc file
         file: PathBuf,
     },
-    /// Rerun the request a receipt records and check every output token
+    /// Check every output token of a receipt against the model, in passes
+    /// as wide as drafts are verified: exactly on the receipt's device
+    /// class, by margin on any other
     VerifyReceipt {
         /// The receipt
         file: PathBuf,
         /// The model file [default: the path in the receipt]
         #[arg(short = 'm', long, value_name = "MODEL")]
         model: Option<PathBuf>,
-        /// Where to rerun [default: the receipt's device]
+        /// Where to check [default: the receipt's device]
         #[arg(long, value_enum, ignore_case = true)]
         device: Option<Device>,
         /// CPU threads [default: all]
         #[arg(short = 't', long, value_name = "N")]
         threads: Option<usize>,
+        /// Rerun the request token by token with drafting off instead
+        #[arg(long, conflicts_with = "any_device")]
+        rerun: bool,
+        /// Judge every token by margin, as across device classes, even on
+        /// the receipt's own
+        #[arg(long)]
+        any_device: bool,
+        /// How far apart, in nats, each logit may be across devices
+        #[arg(long, value_name = "NATS", default_value_t = kinetic_server::receipt::TOLERANCE)]
+        tolerance: f32,
     },
     /// Download the newest release of Kinetic for this computer, check it
     /// against the release's checksums and put it in place of this one
@@ -408,6 +441,17 @@ struct RuntimeArgs {
     /// How the CUDA cache stores values, as --cache-type-k
     #[arg(long, value_enum, value_name = "TYPE", default_value_t = CacheType::F16)]
     cache_type_v: CacheType,
+    /// Directory for the file of keys and values that XLC-1 keeps beyond
+    /// RAM [default: the system's temporary directory]
+    #[arg(long, value_name = "DIR")]
+    kv_dir: Option<PathBuf>,
+    /// How XLC-1 keeps keys and values in RAM and on disk: exactly, or
+    /// rounded after KVarN's rotation and balancing, which changes outputs
+    /// (experimental): kvarn2 in two bits, kvarn2-ternary with keys in two
+    /// bits and values ternary, q8-ternary with keys in eight bits and
+    /// values ternary, ternary in under two bits
+    #[arg(long, value_enum, value_name = "FORMAT", default_value_t = KvStore::F16)]
+    kv_store: KvStore,
     /// Sign receipts with this Ed25519 secret key: 32 bytes or 64 hex digits
     #[arg(long, value_name = "FILE")]
     sign_key: Option<PathBuf>,
@@ -427,6 +471,11 @@ struct RuntimeArgs {
     /// LoRA adapters with scales, as FILE:SCALE, comma-separated; repeatable
     #[arg(long, value_name = "FILE:SCALE", value_delimiter = ',')]
     lora_scaled: Vec<String>,
+    /// A drafter published for the model, such as a DFlash2 GGUF, that
+    /// RAD-1 drafts with beside its own drafters [default: one found beside
+    /// the model file]
+    #[arg(long, value_name = "FILE")]
+    model_draft: Option<PathBuf>,
     #[command(flatten)]
     off: OffArg,
     #[command(flatten)]
@@ -474,6 +523,30 @@ struct OffArg {
         hide_possible_values = true
     )]
     off: Vec<Tech>,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, ValueEnum)]
+enum KvStore {
+    F16,
+    Kvarn2,
+    Kvarn2Ternary,
+    Ternary,
+    Q8Ternary,
+}
+
+#[cfg(feature = "cuda")]
+impl KvStore {
+    fn rounding(self) -> Option<kinetic_models::kv_blocks::KvRounding> {
+        use kinetic_models::kv_blocks::{KvRounding, Rounding};
+        let (k, v) = match self {
+            KvStore::F16 => return None,
+            KvStore::Kvarn2 => (Rounding::TwoBit, Rounding::TwoBit),
+            KvStore::Kvarn2Ternary => (Rounding::TwoBit, Rounding::Ternary),
+            KvStore::Ternary => (Rounding::Ternary, Rounding::Ternary),
+            KvStore::Q8Ternary => (Rounding::Q8, Rounding::Ternary),
+        };
+        Some(KvRounding { k, v })
+    }
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, ValueEnum)]
@@ -719,6 +792,9 @@ fn run(cli: Cli) -> Result<()> {
             prompt,
             prompt_flag,
             receipt,
+            mmproj,
+            image,
+            audio,
             gen,
         } => {
             let (model, first) = model.split()?;
@@ -728,13 +804,35 @@ fn run(cli: Cli) -> Result<()> {
                 }
                 (first, prompt) => first.or(prompt).or(prompt_flag),
             };
-            with_engine(&model, None, &gen.runtime, Some(1), |engine, device, _| {
-                let prompt = match prompt {
-                    Some(p) => p,
-                    None => std::io::read_to_string(std::io::stdin())?,
-                };
-                generate::answer(engine, &gen, &prompt, device, receipt.as_deref())
-            })
+            let read = |paths: &[PathBuf]| {
+                paths
+                    .iter()
+                    .map(|p| std::fs::read(p).map_err(|e| format!("{}: {e}", p.display())))
+                    .collect::<std::result::Result<Vec<_>, _>>()
+            };
+            let (images, audio) = (read(&image)?, read(&audio)?);
+            let mmproj = match images.is_empty() && audio.is_empty() {
+                true => mmproj,
+                false => mmproj.or_else(|| model.projector.clone()),
+            };
+            with_engine(
+                &model,
+                mmproj.as_deref(),
+                &gen.runtime,
+                Some(1),
+                |engine, device, _| {
+                    let prompt = match prompt {
+                        Some(p) => p,
+                        None => std::io::read_to_string(std::io::stdin())?,
+                    };
+                    let prompt = generate::Prompt {
+                        text: &prompt,
+                        images: &images,
+                        audio: &audio,
+                    };
+                    generate::answer(engine, &gen, prompt, device, receipt.as_deref())
+                },
+            )
         }
         Command::Chat { model, mmproj, gen } => {
             let mut model = model.locate()?;
@@ -771,6 +869,7 @@ fn run(cli: Cli) -> Result<()> {
             parallel,
             alias,
             api_key,
+            open,
             runtime,
         } => {
             signals::exit_on_stop();
@@ -796,7 +895,11 @@ fn run(cli: Cli) -> Result<()> {
                 let file = ModelFile::open(path)?;
                 let embedder = Embedder::load(file.source())?;
                 let model = Embeddings::new(&model.name, file.source().header(), embedder)?;
-                kinetic_server::serve_embeddings_with(&model, listen(model.name(), CPU)?, &options);
+                let listener = listen(model.name(), CPU)?;
+                if open {
+                    eprintln!("kinetic: an embedding model has no console to open");
+                }
+                kinetic_server::serve_embeddings_with(&model, listener, &options);
                 return Ok(());
             }
             let mmproj = mmproj.or_else(|| model.projector.clone());
@@ -809,6 +912,11 @@ fn run(cli: Cli) -> Result<()> {
                 |engine, device, technologies| {
                     let listener = listen(engine.name(), device)?;
                     eprintln!("Speed technologies {technologies}");
+                    let console = browser::console_url(listener.local_addr()?);
+                    match open && browser::open(&console) {
+                        true => eprintln!("Console at {console}, opened in your browser"),
+                        false => eprintln!("Console at {console}"),
+                    }
                     kinetic_server::serve_with(engine, listener, &options);
                     Ok(())
                 },
@@ -879,7 +987,17 @@ fn run(cli: Cli) -> Result<()> {
             model,
             device,
             threads,
-        } => receipt::verify(&file, model, device, threads),
+            rerun,
+            any_device,
+            tolerance,
+        } => {
+            let how = match (rerun, any_device) {
+                (true, _) => receipt::How::Rerun,
+                (false, true) => receipt::How::Check(Check::Across(tolerance)),
+                (false, false) => receipt::How::Check(Check::Auto(tolerance)),
+            };
+            receipt::verify(&file, model, device, threads, how)
+        }
         Command::Perplexity {
             model,
             text,
@@ -1010,7 +1128,17 @@ fn with_engine(
         true => Some(1),
         false => parallel,
     };
-    let (placed, kind) = backend(&model, path, runtime, context, parallel)?;
+    let draft_file = match runtime.is_off(Tech::Rad1) {
+        true => None,
+        false => find_companion(path, file.source().header(), runtime.model_draft.as_deref())?
+            .map(|p| GgufFile::open(&p).map_err(|e| format!("{}: {e}", p.display())))
+            .transpose()?,
+    };
+    let draft = draft_file
+        .as_ref()
+        .map(|f| Draft::open(f, source, &scaling, runtime))
+        .transpose()?;
+    let (placed, kind) = backend(&model, draft.as_ref(), path, runtime, context, parallel)?;
     let Placed {
         mut backends,
         device,
@@ -1020,7 +1148,8 @@ fn with_engine(
     let receipts = receipt::receipts(path, kind, &device, matrix, runtime, context)?;
     let mut engine = Engine::new(name, file.source().header(), first, context)?
         .with_backends(backends)
-        .with_receipts(receipts);
+        .with_receipts(receipts)
+        .with_device(&device);
     if runtime.is_off(Tech::ZeroWait) {
         engine = engine.without_zero_wait();
     }
@@ -1030,7 +1159,7 @@ fn with_engine(
         engine = engine.with_chat_template(&source)?;
     }
     let engine = match &projector {
-        Some(p) => {
+        Some(p) if has_vision(p.header()) => {
             #[allow(unused_mut)]
             let mut encoder = VisionEncoder::load(p)?;
             if encoder.n_embd_out() != n_embd {
@@ -1043,13 +1172,35 @@ fn with_engine(
             }
             engine.with_vision(encoder)?
         }
-        None => engine,
+        _ => engine,
+    };
+    let engine = match projector
+        .as_ref()
+        .map(|p| AudioEncoder::load(p))
+        .transpose()?
+    {
+        Some(Some(encoder)) => {
+            if encoder.n_embd_out() != n_embd {
+                return Err("the projector was made for a different model".into());
+            }
+            engine.with_audio(encoder)?
+        }
+        _ => engine,
     };
     f(
         &engine,
         &device,
         &tech::status(&runtime.turned_off(), kind, &Tech::ALL),
     )
+}
+
+/// Whether a projector file holds a vision tower; files from before audio
+/// towers do not say and always do.
+fn has_vision(header: &Gguf) -> bool {
+    header
+        .get("clip.has_vision_encoder")
+        .and_then(|v| v.as_bool())
+        .unwrap_or(true)
 }
 
 /// `wanted`, or when its cache would not fit beside the model on the CUDA
@@ -1100,6 +1251,56 @@ fn default_slots(model: &Model, context: usize) -> usize {
     })
 }
 
+/// A drafter published for the model and what drafting with it takes on
+/// each device: a DFlash2 drafter runs beside a CUDA model, any companion
+/// on the CPU, on a copy of the model that returns the hidden states it
+/// reads.
+struct Draft<'a> {
+    file: &'a GgufFile,
+    #[cfg(feature = "cuda")]
+    dflash2: Option<Dflash2<'a>>,
+    tapped: Option<Model<'a>>,
+}
+
+impl<'a> Draft<'a> {
+    fn open(
+        file: &'a GgufFile,
+        model: &'a dyn TensorSource,
+        scaling: &RopeScaling,
+        runtime: &RuntimeArgs,
+    ) -> Result<Draft<'a>> {
+        #[cfg(feature = "cuda")]
+        let dflash2 = match file.header().architecture() {
+            Some("dflash2") => Some(Dflash2::load(file)?),
+            _ => None,
+        };
+        let tapped = match runtime.device {
+            Device::Auto | Device::Cpu => {
+                let mut tapped = kinetic_models::load_with(model, scaling)?;
+                if runtime.is_off(Tech::Shortlist) {
+                    tapped.disable_shortlist();
+                }
+                tapped.set_taps(companion_taps(&*load_companion(file)?, &tapped)?);
+                Some(tapped)
+            }
+            _ => None,
+        };
+        Ok(Draft {
+            file,
+            #[cfg(feature = "cuda")]
+            dflash2,
+            tapped,
+        })
+    }
+
+    /// A CPU backend drafting with the companion, when it loads.
+    fn on_cpu(&'a self) -> Option<CpuBackend<'a>> {
+        let tapped = self.tapped.as_ref()?;
+        let companion = load_companion(self.file).ok()?;
+        CpuBackend::with_companion(tapped, companion).ok()
+    }
+}
+
 /// Backends for one model on one device, one per request answered at once.
 struct Placed<'a> {
     backends: Vec<Box<dyn Backend + 'a>>,
@@ -1113,22 +1314,24 @@ struct Placed<'a> {
 /// as memory allows, the device's description and its kind.
 fn backend<'a>(
     model: &'a Model<'a>,
+    draft: Option<&'a Draft<'a>>,
     path: &Path,
     runtime: &RuntimeArgs,
     context: usize,
     parallel: Option<usize>,
 ) -> Result<(Placed<'a>, Device)> {
     let picked = gpu::pick(runtime.device, |kind| match kind {
-        Device::Cuda => cuda_backend(model, path, runtime, context, parallel),
+        Device::Cuda => cuda_backend(model, draft, path, runtime, context, parallel),
         _ => vulkan_backend(model, path, runtime, context),
     })?;
     if let Some(gpu) = picked {
         return Ok(gpu);
     }
     let rad1 = !runtime.is_off(Tech::Rad1);
-    let new = || match rad1 {
-        true => CpuBackend::new(model),
-        false => CpuBackend::new(model).without_drafts(),
+    let new = || match (rad1, draft.and_then(Draft::on_cpu)) {
+        (true, Some(backend)) => backend,
+        (true, None) => CpuBackend::new(model),
+        (false, _) => CpuBackend::new(model).without_drafts(),
     };
     let cpu = match warm_cache(model, path, runtime, None) {
         Some(w) => new().with_warm(w),
@@ -1157,6 +1360,7 @@ fn backend<'a>(
 #[cfg(feature = "cuda")]
 fn cuda_backend<'a>(
     model: &'a Model<'a>,
+    draft: Option<&'a Draft<'a>>,
     path: &Path,
     runtime: &RuntimeArgs,
     context: usize,
@@ -1170,9 +1374,13 @@ fn cuda_backend<'a>(
         eager: runtime.is_off(Tech::Torque),
         cache_k: runtime.cache_type_k.into(),
         cache_v: runtime.cache_type_v.into(),
+        kv_offload: runtime.is_off(Tech::Xlc1).then_some(false),
+        kv_dir: runtime.kv_dir.clone(),
+        kv_rounding: runtime.kv_store.rounding(),
         ..kinetic_models::cuda::Placement::default()
     };
-    let gpu = match kinetic_server::CudaBackend::with_placement(model, context, placement) {
+    let drafter = draft.and_then(|d| d.dflash2.as_ref());
+    let gpu = match kinetic_server::CudaBackend::with_drafter(model, context, placement, drafter) {
         Ok(gpu) if runtime.is_off(Tech::Rad1) => gpu.without_drafts(),
         Ok(gpu) => gpu,
         Err(e) => return Some(Err(e)),
@@ -1211,6 +1419,7 @@ fn cuda_backend<'a>(
 #[cfg(not(feature = "cuda"))]
 fn cuda_backend<'a>(
     _model: &'a Model<'a>,
+    _draft: Option<&'a Draft<'a>>,
     _path: &Path,
     _runtime: &RuntimeArgs,
     _context: usize,

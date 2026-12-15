@@ -96,11 +96,12 @@ __device__ __forceinline__ void attn_flash_impl(const AttnArgs& a, unsigned n) {
         }
         cp_async_commit();
     };
-    load_tile(lo, 0);
+    const unsigned first = attn_next_kept(a, t0, last, lo, hi, KV);
+    if (first < hi) load_tile(first, 0);
 
     // Rows g and g + 8 of the warp: their positions, first visible keys and
     // queries as A fragments, one per 16 dims.
-    unsigned qpos[2], qstart[2];
+    unsigned qpos[2], qstart[2], qtok[2];
     const float* q_rows[2];
     [[maybe_unused]] unsigned q[Q_SPLIT ? 1 : HD / 16][4];
     [[maybe_unused]] unsigned q_lo[LOW_SHARED || Q_SPLIT ? 1 : HD / 16][4];
@@ -110,7 +111,8 @@ __device__ __forceinline__ void attn_flash_impl(const AttnArgs& a, unsigned n) {
         const unsigned tok = t0 + 16 * warp + g + 8 * r;
         qpos[r] = pos0 + tok;
         qstart[r] = attn_start(a, qpos[r]);
-        const float* row = a.q + min(tok, n - 1) * a.q_stride + h * a.q_head_stride + 2 * t;
+        qtok[r] = min(tok, n - 1);
+        const float* row = a.q + qtok[r] * a.q_stride + h * a.q_head_stride + 2 * t;
         q_rows[r] = row;
 #pragma unroll
         for (unsigned d = 0; d < (Q_SPLIT ? 0 : HD / 16); ++d) {
@@ -133,9 +135,10 @@ __device__ __forceinline__ void attn_flash_impl(const AttnArgs& a, unsigned n) {
     float o[VD / 8][4] = {};
     float m[2] = {-CUDART_INF_F, -CUDART_INF_F}, l[2] = {0.0f, 0.0f};
 
-    for (unsigned k0 = lo, buf = 0; k0 < hi; k0 += KV, buf ^= 1) {
-        if (k0 + KV < hi) {
-            load_tile(k0 + KV, buf ^ 1);
+    for (unsigned k0 = first, buf = 0, next; k0 < hi; k0 = next, buf ^= 1) {
+        next = attn_next_kept(a, t0, last, k0 + KV, hi, KV);
+        if (next < hi) {
+            load_tile(next, buf ^ 1);
             cp_async_wait<1>();
         } else {
             cp_async_wait<0>();
@@ -187,7 +190,7 @@ __device__ __forceinline__ void attn_flash_impl(const AttnArgs& a, unsigned n) {
 #pragma unroll
                 for (unsigned c = 0; c < 2; ++c) {
                     const unsigned kp = k0 + 8 * j + 2 * t + c;
-                    const bool visible = kp <= qpos[r] && kp >= qstart[r];
+                    const bool visible = kp <= qpos[r] && kp >= qstart[r] && attn_kept(a, qtok[r], kp);
                     float& v = s[j][2 * r + c];
                     v = visible ? v * scale : -CUDART_INF_F;
                     mx = fmaxf(mx, v);

@@ -2,10 +2,10 @@ use kinetic_vulkan::{
     Commands, DeltaShape, DeltaState, DeltaWeights, DeviceBuffer, DeviceMatrix, Out, Rows,
 };
 
-use super::layer::R;
+use super::layer::{unsupported, R};
 use super::work::{Needs, Work};
 use super::Gpu;
-use crate::blocks::DeltaNet;
+use crate::blocks::{DeltaNet, OutGate};
 use crate::LoadError;
 
 /// Gated delta-rule linear attention on the device; see [`DeltaNet`].
@@ -24,6 +24,9 @@ pub(super) struct VulkanDeltaNet {
 
 impl VulkanDeltaNet {
     pub fn upload(gpu: &Gpu, d: &DeltaNet) -> Result<Self, LoadError> {
+        if d.out_gate != OutGate::Silu {
+            return Err(unsupported("delta-rule layers with a sigmoid output gate"));
+        }
         let shape = DeltaShape {
             n_k_heads: d.n_k_heads,
             n_v_heads: d.n_v_heads,

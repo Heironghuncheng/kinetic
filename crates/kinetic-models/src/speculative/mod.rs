@@ -34,11 +34,13 @@ use std::time::Instant;
 
 mod companion;
 mod cost;
+mod dflash2;
 mod draft;
 mod dry;
 mod dspark;
 mod ensemble;
 mod filters;
+mod host;
 mod logprobs;
 mod lookup;
 mod mtp;
@@ -46,24 +48,28 @@ mod policy;
 mod reach;
 mod sampler;
 mod session;
+mod tally;
 mod target;
 #[cfg(test)]
 mod tests;
 
-pub use companion::{find_companion, load_companion, Companion, CompanionDrafter};
+pub use companion::{companion_taps, find_companion, load_companion, Companion, CompanionDrafter};
 pub use cost::Costs;
+pub use dflash2::Dflash2Companion;
 pub use draft::Draft;
 pub use dry::dry_breakers;
 pub use dspark::DsparkCompanion;
 pub use ensemble::Ensemble;
+pub use host::Host;
 pub use logprobs::{Logprobs, TokenLogprob};
 pub use lookup::Lookup;
 pub use mtp::{MtpDrafter, Predictor};
 pub use policy::{Greedy, Policy};
 pub use reach::Reach;
-pub use sampler::{Sampler, Sampling};
+pub use sampler::{Judgement, Sampler, Sampling, FARTHEST};
 pub use session::SessionIndex;
-pub use target::Target;
+pub use tally::Tally;
+pub use target::{ExpertUse, Target};
 
 /// A source of draft tokens for target model `M`.
 pub trait Drafter<M: Target> {
@@ -127,11 +133,16 @@ pub struct Decoder<D> {
     /// cut to the length that pays most for them.
     pub costs: Costs,
     pub reach: Reach,
+    pub tally: Tally,
     draft_len: usize,
     /// Whether the last draft verified was accepted whole.
     whole: bool,
     pause: usize,
     paused_for: usize,
+    /// Steps since a dear drafter was last asked for a draft, and after
+    /// how many it is asked again.
+    unasked: usize,
+    rejudge: usize,
     /// The token the next step starts with, chosen from the scores after
     /// the context; verification that rejects a draft leaves the token it
     /// drew here.
@@ -156,10 +167,13 @@ impl<D> Decoder<D> {
             row_cost: ROW_COST,
             costs: Costs::default(),
             reach: Reach::default(),
+            tally: Tally::default(),
             draft_len: 8,
             whole: false,
             pause: 0,
             paused_for: 0,
+            unasked: 0,
+            rejudge: REJUDGE,
             next: None,
         }
     }
@@ -237,19 +251,25 @@ impl<D> Decoder<D> {
         D: Drafter<M>,
     {
         let next = self.next.take().expect("no token chosen: prefill first");
-        let start = Instant::now();
         context.push(next);
         self.reach.judge(context);
         let len = self
             .draft_len
             .min(self.max_draft)
             .min(limit.saturating_sub(1));
-        let mut draft = if stop(next) || len == 0 || self.paused_for > 0 {
+        let mut draft = if stop(next) || len == 0 || self.paused_for > 0 || !self.asks(len) {
             self.paused_for = self.paused_for.saturating_sub(1);
+            self.tally.unasked += 1;
             Draft::default()
         } else {
-            self.drafter.propose_tree(model, context, len)
+            let asked = Instant::now();
+            let draft = self.drafter.propose_tree(model, context, len);
+            self.costs.record_drafting(asked.elapsed());
+            self.tally.empty += usize::from(draft.is_empty());
+            draft
         };
+        let start = Instant::now();
+        let proposed = draft.len();
         draft.truncate(len);
         if !self.tree_pays(&draft) {
             draft.keep_chain();
@@ -259,13 +279,65 @@ impl<D> Decoder<D> {
             let chances = self.reach.chances(draft.len(), self.whole);
             draft.truncate(self.costs.best_len(&chances));
         }
+        self.tally.proposed += proposed;
+        self.tally.steps += 1;
+        self.verify(model, policy, state, context, draft, stop, Some(start))
+    }
+
+    /// [`Decoder::step`] with `draft`, tokens known in advance such as the
+    /// output a receipt records, for the draft: verified as one chain in
+    /// one pass however long it is, so it must fit the rows a pass of the
+    /// model verifies. What is kept is what plain decoding gives, whatever
+    /// `draft` holds.
+    pub fn step_along<M: Target, P: Policy<M>>(
+        &mut self,
+        model: &M,
+        policy: &mut P,
+        state: &mut M::State,
+        context: &mut Vec<u32>,
+        draft: &[u32],
+        stop: impl Fn(u32) -> bool,
+    ) -> Step
+    where
+        D: Drafter<M>,
+    {
+        let next = self.next.take().expect("no token chosen: prefill first");
+        context.push(next);
+        let draft = match stop(next) {
+            true => Draft::default(),
+            false => Draft::chain(draft.to_vec()),
+        };
+        self.verify(model, policy, state, context, draft, stop, None)
+    }
+
+    /// Runs the last token of `context` with `draft` after it and keeps
+    /// what `policy` agrees with down one path. A step that `started` at a
+    /// time tunes drafting by how it went.
+    #[allow(clippy::too_many_arguments)]
+    fn verify<M: Target, P: Policy<M>>(
+        &mut self,
+        model: &M,
+        policy: &mut P,
+        state: &mut M::State,
+        context: &mut Vec<u32>,
+        mut draft: Draft,
+        stop: impl Fn(u32) -> bool,
+        started: Option<Instant>,
+    ) -> Step
+    where
+        D: Drafter<M>,
+    {
+        let next = context[context.len() - 1];
         if draft.is_empty() {
             let (scores, hidden) = policy.score(model, state, &[next], false);
             self.drafter.observe(model, &[next], &hidden);
             if !stop(next) {
                 self.next = Some(policy.choose(model, &scores, 0, context));
             }
-            self.costs.record(1, start.elapsed());
+            if let Some(start) = started {
+                self.costs.record(1, start.elapsed());
+                self.tally.tokens += 1;
+            }
             return Step {
                 tokens: 1,
                 drafted: 0,
@@ -312,13 +384,38 @@ impl<D> Decoder<D> {
             .copied()
             .collect();
         self.drafter.observe(model, &kept, &kept_hidden);
-        self.tune_draft_len(path.len() - 1, draft.depth());
-        self.costs.record(tokens.len(), start.elapsed());
+        if let Some(start) = started {
+            self.tune_draft_len(path.len() - 1, draft.depth());
+            self.costs.record(tokens.len(), start.elapsed());
+            self.tally.tokens += path.len();
+            self.tally.verified += tokens.len() - 1;
+            self.tally.accepted += path.len() - 1;
+        }
         self.next = drawn;
         Step {
             tokens: path.len(),
             drafted: draft.len(),
         }
+    }
+
+    /// Whether to ask for a draft of up to `len` tokens: drafting is cheap,
+    /// or drafts so far came true often enough to pay for drafting and
+    /// verifying one, or they were last judged long ago. A drafter not
+    /// asked costs nothing.
+    /// Each time such a look back finds drafting still dear, the next one
+    /// waits twice as long.
+    fn asks(&mut self, len: usize) -> bool {
+        let pays = self.costs.drafting_is_cheap()
+            || !self.reach.judged()
+            || self.costs.best_len(&self.reach.chances(len, self.whole)) > 0;
+        let rejudge = !pays && self.unasked >= self.rejudge;
+        match (pays, rejudge) {
+            (true, _) => self.rejudge = REJUDGE,
+            (false, true) => self.rejudge = (2 * self.rejudge).min(MAX_REJUDGE),
+            (false, false) => {}
+        }
+        self.unasked = if pays || rejudge { 0 } else { self.unasked + 1 };
+        pays || rejudge
     }
 
     /// Whether verifying all of a branching `draft` beats verifying its
@@ -347,6 +444,12 @@ impl<D> Decoder<D> {
         }
     }
 }
+
+/// Steps after which a drafter too dear for the drafts it made is first
+/// asked again, so that drafts that would now come true are found, and the
+/// most it waits.
+const REJUDGE: usize = 32;
+const MAX_REJUDGE: usize = 1024;
 
 /// The default [`Decoder::row_cost`]: chains only. On the CPU a row costs
 /// about 0.1 of a pass on small models and more on large ones.

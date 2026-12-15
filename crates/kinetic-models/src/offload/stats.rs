@@ -23,6 +23,11 @@ pub struct Stats {
     /// Experts the host ran, and the weight bytes it read for them.
     pub host_experts: u64,
     pub host_bytes: u64,
+    /// Seconds the host waited for the device to hand it a layer's routing,
+    /// ran experts, and staged the copies a layer waited for.
+    pub wait_seconds: f64,
+    pub host_seconds: f64,
+    pub load_seconds: f64,
 }
 
 impl Stats {

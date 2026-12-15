@@ -30,6 +30,7 @@ fn generate(backend: &mut dyn Backend, case: &Case) -> Vec<u32> {
         grammar: None,
         images: &[],
         logprobs: None,
+        follow: None,
     };
     let mut out = Vec::new();
     backend.generate(&case.prompt, &job, &mut |t| {

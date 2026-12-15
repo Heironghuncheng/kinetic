@@ -9,25 +9,33 @@ mod depth;
 mod folding;
 mod mamba2;
 mod moe;
+mod ngram;
 mod relative;
 mod short_conv;
 mod snapshot;
+mod sparse;
+mod streams;
 mod tree;
 
 pub use attention::{Attention, Gate, KvCache, Rope, RopeLayout, SharedKv};
-pub use delta_net::{DeltaNet, DeltaNetState};
+pub use delta_net::{DeltaNet, DeltaNetState, OutGate};
 pub use depth::{mix, Control};
 pub use folding::Folding;
 pub use mamba2::{Mamba2, Mamba2State};
 #[cfg(all(test, feature = "cuda"))]
 pub(crate) use moe::scale_offsets;
+#[cfg(feature = "trace")]
+pub use moe::trace;
 #[cfg(any(feature = "cuda", feature = "vulkan"))]
 pub(crate) use moe::Job;
 #[cfg(feature = "cuda")]
 pub(crate) use moe::{packed_dot, unpack, unpacked_dot, Pick, Unpacked};
 pub(crate) use moe::{ExpertNorms, Experts, Gating, Glu, Moe};
+pub use ngram::{NgramHash, NgramInput, NgramState};
 pub use relative::{RelAttention, RelState};
 pub use short_conv::{ShortConv, ShortConvState};
+pub use sparse::{SparseAttention, SparseState};
+pub use streams::{StreamMix, Streams};
 pub use tree::Tree;
 
 use std::sync::Arc;
@@ -46,6 +54,10 @@ pub enum Mixer<'a> {
     /// Attention by relative distance, whose layers run inside their
     /// model's network (Inkling 2).
     Relative(Box<RelAttention<'a>>),
+    /// Attention over the positions an indexer picks.
+    Sparse(Box<SparseAttention<'a>>),
+    /// Hashed n-gram inputs, which run inside their model's streams.
+    Ngram(Box<NgramInput<'a>>),
 }
 
 #[derive(Clone)]
@@ -56,6 +68,8 @@ pub enum MixerState {
     Mamba2(Mamba2State),
     Parallel(Vec<MixerState>),
     Relative(Box<RelState>),
+    Sparse(SparseState),
+    Ngram(NgramState),
 }
 
 impl MixerState {
@@ -68,6 +82,8 @@ impl MixerState {
             MixerState::Mamba2(s) => s.checkpoint(),
             MixerState::Parallel(s) => s.iter_mut().for_each(MixerState::checkpoint),
             MixerState::Relative(s) => s.checkpoint(),
+            MixerState::Sparse(s) => s.checkpoint(),
+            MixerState::Ngram(s) => s.checkpoint(),
         }
     }
 }
@@ -114,6 +130,8 @@ impl Mixer<'_> {
             Mixer::Mamba2(m) => MixerState::Mamba2(m.new_state()),
             Mixer::Parallel(ms) => MixerState::Parallel(ms.iter().map(Mixer::new_state).collect()),
             Mixer::Relative(a) => MixerState::Relative(Box::new(a.new_state())),
+            Mixer::Sparse(_) => MixerState::Sparse(SparseState::default()),
+            Mixer::Ngram(g) => MixerState::Ngram(g.new_state()),
         }
     }
 
@@ -130,6 +148,8 @@ impl Mixer<'_> {
             Mixer::Mamba2(m) => m.inner() * m.d_state + m.channels() * (m.conv_taps - 1),
             Mixer::Parallel(ms) => return ms.iter().map(|m| m.state_bytes(len)).sum(),
             Mixer::Relative(a) => a.state_floats(len),
+            Mixer::Sparse(s) => s.state_floats(len),
+            Mixer::Ngram(g) => g.state_floats(),
         };
         floats * size_of::<f32>()
     }
@@ -146,6 +166,8 @@ impl Mixer<'_> {
                 ms.iter().zip(ss).for_each(|(m, s)| m.rollback(s, rows))
             }
             (Mixer::Relative(a), MixerState::Relative(s)) => a.rollback(s, rows),
+            (Mixer::Sparse(_), MixerState::Sparse(s)) => s.rollback(rows),
+            (Mixer::Ngram(_), MixerState::Ngram(s)) => s.rollback(rows),
             _ => unreachable!("state does not belong to this mixer"),
         }
     }
@@ -176,6 +198,8 @@ impl Mixer<'_> {
                 })
                 .expect("parallel mixers"),
             (Mixer::Relative(_), _) => unreachable!("relative attention runs in its network"),
+            (Mixer::Sparse(a), MixerState::Sparse(s)) => a.forward(h, pos0, grid, tree, s),
+            (Mixer::Ngram(_), _) => unreachable!("n-gram inputs run in their streams"),
             _ => unreachable!("state does not belong to this mixer"),
         }
     }
@@ -243,6 +267,8 @@ impl Mixer<'_> {
                 })
                 .expect("parallel mixers"),
             Mixer::Relative(_) => unreachable!("relative attention runs in its network"),
+            Mixer::Sparse(a) => a.forward_parts(h, parts),
+            Mixer::Ngram(_) => unreachable!("n-gram inputs run in their streams"),
         }
     }
 }

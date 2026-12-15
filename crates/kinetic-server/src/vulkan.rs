@@ -10,8 +10,9 @@ use kinetic_models::{LoadError, Model, State};
 
 use crate::backend::{Backend, Job, Timings};
 use crate::cpu::CpuBackend;
-use crate::drafter::{self, Source};
+use crate::drafter::{self, SendDrafter, Source};
 use crate::sequence::{self, Run, Sequence, PREFILL_CHUNK};
+use crate::Place;
 
 /// Runs a model on a Vulkan GPU (AMD, Intel or NVIDIA) with the guarantees
 /// of [`CpuBackend`]: speculative decoding that changes no token, greedy or
@@ -25,7 +26,7 @@ use crate::sequence::{self, Run, Sequence, PREFILL_CHUNK};
 pub struct VulkanBackend<'a> {
     gpu: VulkanModel<'a>,
     model: &'a Model<'a>,
-    decoder: Decoder<Ensemble<Source<VulkanModel<'a>>>>,
+    decoder: Decoder<Ensemble<Source<VulkanModel<'a>, SendDrafter<'a, VulkanModel<'a>>>>>,
     cached: Option<Sequence<VulkanState>>,
     /// Whether `cached` ends with tokens a reply ran as decode steps.
     replied: bool,
@@ -298,6 +299,13 @@ impl Backend for VulkanBackend<'_> {
             sequence::generate(self, prompt, job, emit)
         } else {
             self.cpu.generate(prompt, job, emit)
+        }
+    }
+
+    fn place(&self, tensor: &str) -> Option<Place> {
+        match self.gpu.on_device(tensor) {
+            true => Some(Place::Gpu),
+            false => Some(Place::Ram),
         }
     }
 

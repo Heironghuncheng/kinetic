@@ -92,7 +92,8 @@ __device__ __forceinline__ void attn_tile_impl(const AttnArgs& a, unsigned n, Ti
     }
     float o[8][4 * VQ] = {};
 
-    for (unsigned k0 = lo; k0 < hi; k0 += TILE_K) {
+    for (unsigned k0 = attn_next_kept(a, t0, last, lo, hi, TILE_K); k0 < hi;
+         k0 = attn_next_kept(a, t0, last, k0 + TILE_K, hi, TILE_K)) {
         float s[4][4] = {};
         for (unsigned d0 = 0; d0 < HD; d0 += TILE_D) {
             // the slices were last read by the previous slice or sub-tile
@@ -135,7 +136,7 @@ __device__ __forceinline__ void attn_tile_impl(const AttnArgs& a, unsigned n, Ti
 #pragma unroll
             for (unsigned j = 0; j < 4; ++j) {
                 const unsigned kp = k0 + 4 * sk + j;
-                const bool visible = kp <= qpos[i] && kp >= qstart[i];
+                const bool visible = kp <= qpos[i] && kp >= qstart[i] && attn_kept(a, min(t0 + 4 * sq + i, n - 1), kp);
                 s[i][j] = visible ? s[i][j] * scale : -CUDART_INF_F;
                 mx = fmaxf(mx, s[i][j]);
             }
@@ -286,7 +287,8 @@ __device__ __forceinline__ void attn_tile_half_impl(const AttnArgs& a, unsigned 
     }
     float o[8][4 * VQ] = {};
 
-    for (unsigned k0 = lo; k0 < hi; k0 += TILE_K) {
+    for (unsigned k0 = attn_next_kept(a, t0, last, lo, hi, TILE_K); k0 < hi;
+         k0 = attn_next_kept(a, t0, last, k0 + TILE_K, hi, TILE_K)) {
         float s[4][4] = {};
         for (unsigned d0 = 0; d0 < HD; d0 += TH_D) {
             // the slices were last read by the previous slice or sub-tile
@@ -342,7 +344,7 @@ __device__ __forceinline__ void attn_tile_half_impl(const AttnArgs& a, unsigned 
 #pragma unroll
             for (unsigned j = 0; j < 4; ++j) {
                 const unsigned kp = k0 + 4 * sk + j;
-                const bool visible = kp <= qpos[i] && kp >= qstart[i];
+                const bool visible = kp <= qpos[i] && kp >= qstart[i] && attn_kept(a, min(t0 + 4 * sq + i, n - 1), kp);
                 s[i][j] = visible ? s[i][j] * scale : -CUDART_INF_F;
                 mx = fmaxf(mx, s[i][j]);
             }

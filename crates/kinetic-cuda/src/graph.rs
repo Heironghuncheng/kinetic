@@ -1,6 +1,8 @@
+use std::cell::Cell;
 use std::ffi::c_uint;
 use std::ptr;
 use std::rc::Rc;
+use std::sync::{PoisonError, RwLock, RwLockReadGuard, RwLockWriteGuard};
 
 use crate::context::Context;
 use crate::driver::{CuGraph, CuGraphExec};
@@ -10,6 +12,48 @@ use crate::stream::Stream;
 /// CU_STREAM_CAPTURE_MODE_THREAD_LOCAL: only this thread's calls may not
 /// interfere with the capture.
 const CAPTURE_THREAD_LOCAL: c_uint = 1;
+
+/// Held to record a graph, and shared by calls on the legacy default
+/// stream. Such a call joins every blocking stream of its context, the
+/// primary context every thread of the process shares, and the driver
+/// refuses it while another thread records one of them.
+static RECORDING: RwLock<()> = RwLock::new(());
+
+thread_local! {
+    /// Whether this thread holds [`RECORDING`] to record.
+    static RECORDS: Cell<bool> = const { Cell::new(false) };
+}
+
+/// Holds other threads' recordings off while a call on the legacy stream
+/// runs. A thread that is recording takes nothing: the driver refuses its
+/// own call either way.
+pub(crate) fn legacy_call() -> Option<RwLockReadGuard<'static, ()>> {
+    (!RECORDS.get()).then(|| RECORDING.read().unwrap_or_else(PoisonError::into_inner))
+}
+
+/// [`RECORDING`] taken by this thread while it records.
+struct Recording(Option<RwLockWriteGuard<'static, ()>>);
+
+impl Recording {
+    fn begin() -> Recording {
+        let nested = RECORDS.replace(true);
+        Recording((!nested).then(|| RECORDING.write().unwrap_or_else(PoisonError::into_inner)))
+    }
+}
+
+impl Drop for Recording {
+    fn drop(&mut self) {
+        if self.0.is_some() {
+            RECORDS.set(false);
+        }
+    }
+}
+
+/// Whether this thread is recording a graph, so that work it queues does
+/// not run now.
+pub fn capturing() -> bool {
+    RECORDS.get()
+}
 
 /// Recorded stream work that replays with one launch, cutting the launch
 /// cost of many small kernels.
@@ -26,6 +70,7 @@ impl Stream {
     pub fn capture(&self, record: impl FnOnce() -> Result<()>) -> Result<Graph> {
         let ctx = self.context().clone();
         let api = ctx.enter()?;
+        let _recording = Recording::begin();
         // SAFETY: the stream is live and not being captured.
         api.check("cuStreamBeginCapture", unsafe {
             (api.stream_begin_capture)(self.raw(), CAPTURE_THREAD_LOCAL)

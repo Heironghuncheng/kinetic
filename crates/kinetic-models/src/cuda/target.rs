@@ -1,5 +1,6 @@
 use super::{CudaModel, CudaMtpState, CudaState};
-use crate::speculative::{Predictor, Target};
+use crate::speculative::{ExpertUse, Host, Predictor, Target};
+use crate::LoadError;
 
 fn device<T>(r: kinetic_cuda::Result<T>) -> T {
     r.unwrap_or_else(|e| panic!("CUDA: {e}"))
@@ -37,6 +38,13 @@ impl Target for CudaModel<'_> {
         scores[row]
     }
 
+    fn expert_use(&self) -> Option<ExpertUse> {
+        self.stats().map(|s| ExpertUse {
+            used: s.used,
+            missed: s.host_experts + s.loaded,
+        })
+    }
+
     fn checkpoint(&self, state: &mut CudaState) {
         device(CudaModel::checkpoint(self, state));
     }
@@ -61,6 +69,10 @@ impl Predictor for CudaModel<'_> {
         state.len()
     }
 
+    fn mtp_on_host(&self) -> bool {
+        self.mtp_on_host()
+    }
+
     fn mtp_forward(&self, state: &mut CudaMtpState, hidden: &[f32], tokens: &[u32]) -> Vec<f32> {
         device(CudaModel::mtp_forward(self, state, hidden, tokens))
     }
@@ -75,5 +87,31 @@ impl Predictor for CudaModel<'_> {
 
     fn mtp_rollback(&self, state: &mut CudaMtpState, fed: usize, keep: usize) {
         device(CudaModel::mtp_rollback(self, state, fed, keep));
+    }
+}
+
+impl Host for CudaModel<'_> {
+    fn n_layers(&self) -> usize {
+        self.host.n_layers()
+    }
+
+    fn visit_after(&self, layer: usize) -> Option<usize> {
+        self.host.visit_after(layer)
+    }
+
+    fn taps(&self) -> &[usize] {
+        &self.taps
+    }
+
+    fn set_taps(&mut self, visits: Vec<usize>) -> Result<(), LoadError> {
+        CudaModel::set_taps(self, visits)
+    }
+
+    fn embedding(&self, token: u32) -> Vec<f32> {
+        self.host.first_layer_input(&[token])
+    }
+
+    fn head_logits(&self, rows: &[f32]) -> Vec<f32> {
+        self.host.draft_logits(rows, self.n_vocab())
     }
 }

@@ -19,6 +19,7 @@
 
 mod attention;
 mod delta_net;
+mod dflash2;
 mod expand;
 mod experts;
 mod ffn;
@@ -30,17 +31,24 @@ mod layer;
 mod mamba2;
 mod mtp;
 mod network;
+mod ngram;
 mod pass;
 mod per_layer;
 #[cfg(test)]
 mod pieces;
+mod places;
 mod relative;
 mod scratch;
 mod short_conv;
+mod sparse;
 mod split;
 mod staging;
+mod streams;
 mod target;
 mod tensor;
+mod tiers;
+mod tiles;
+mod timing;
 
 use std::cell::{Cell, RefCell};
 use std::ops::Range;
@@ -67,13 +75,17 @@ use pass::{PassRows, PASS_ROWS};
 use per_layer::{CudaLayerInput, CudaPerLayer};
 use scratch::{Scratch, Spare, Work};
 use staging::Staging;
+use streams::CudaStreams;
 use tensor::Part;
 
+pub use dflash2::CudaDflash2;
 pub use experts::{Plan, PoolPlan, Stats};
 pub use host::CudaRunner;
 pub use lanes::{Ran, Run};
 pub use mtp::CudaMtpState;
 pub use split::Placement;
+pub use tiers::{KvTiers, TierStats};
+pub use timing::{take_sparse_times, SparseTimes};
 
 /// Most tokens one prefill pass runs on GPUs with tensor cores; a state
 /// keeps buffers for this many.
@@ -127,6 +139,9 @@ struct Gpu {
     expanded: Expanded,
     /// Device bytes the planner leaves free.
     reserve: usize,
+    /// Where attention that selects blocks keeps its keys and values, when
+    /// off the device.
+    kv_tiers: Option<tiers::KvTiers>,
 }
 
 /// Layers that run on a further device, after those of the device before.
@@ -157,6 +172,7 @@ impl Gpu {
             cache: [KvType::F16; 2],
             expanded: Expanded::default(),
             reserve: 0,
+            kv_tiers: None,
             ctx,
         })
     }
@@ -183,6 +199,22 @@ impl Gpu {
         self.expanded
             .add(m.ty, bytes.len() as isize - m.data.len() as isize);
         let wide = kinetic_quant::Matrix::new(expand::EXPANDED, &bytes, m.rows, m.cols);
+        DeviceMatrix::upload(&self.ctx, &wide)
+    }
+
+    /// Uploads `m`, as F32 when no GEMV kernel reads its type: for small
+    /// matrices whose products must keep the host's values, as BF16 ones
+    /// do in F32.
+    fn exact_matrix(&self, m: &kinetic_quant::Matrix) -> kinetic_cuda::Result<DeviceMatrix> {
+        if DeviceMatrix::reads(m.ty) {
+            return DeviceMatrix::upload(&self.ctx, m);
+        }
+        let mut values = vec![0.0f32; m.rows * m.cols];
+        kinetic_quant::dequantize(m.ty, m.data, &mut values)
+            .map_err(|_| kinetic_cuda::Error::Unsupported(m.ty))?;
+        let bytes: Vec<u8> = values.iter().flat_map(|v| v.to_le_bytes()).collect();
+        let wide =
+            kinetic_quant::Matrix::new(kinetic_quant::TensorType::F32, &bytes, m.rows, m.cols);
         DeviceMatrix::upload(&self.ctx, &wide)
     }
 
@@ -221,6 +253,14 @@ pub struct CudaModel<'m> {
     layers: Vec<CudaLayer>,
     /// Runs `layers` in a model whose layers do not run one after another.
     network: Option<CudaNetwork>,
+    /// Runs `layers` in a model whose residual is kept as several streams.
+    streams: Option<CudaStreams>,
+    /// Layer visits whose input hidden states every run returns after the
+    /// final one; see [`CudaModel::set_taps`].
+    taps: Vec<usize>,
+    /// Positions back from the end of a prompt whose taps are read; see
+    /// [`CudaModel::set_tap_window`].
+    tap_window: Option<usize>,
     /// The layers after `layers`, on further devices in turn; or, with
     /// `tensor`, the other devices' shares of every layer.
     shards: Vec<Shard>,
@@ -387,6 +427,7 @@ impl<'m> CudaModel<'m> {
             gpu.reserve = placement
                 .device_reserve
                 .unwrap_or_else(|| experts::device_reserve(total));
+            gpu.kv_tiers = tiers::choose(model, context, total, &placement);
             Ok(gpu)
         };
         let gpu = device(placement.devices.first().copied().unwrap_or(0))?;
@@ -403,6 +444,12 @@ impl<'m> CudaModel<'m> {
             })
             .collect::<Result<Vec<_>, LoadError>>()?;
         let moes = routed_experts(model)?;
+        if model.streams.is_some() && moes.is_none() {
+            return Err(LoadError(
+                "a residual of several streams runs on CUDA only in models with routed experts"
+                    .into(),
+            ));
+        }
         if !others.is_empty() {
             check_splits(model, moes.is_some())?;
         }
@@ -447,15 +494,15 @@ impl<'m> CudaModel<'m> {
             .as_ref()
             .map(|p| CudaPerLayer::upload(&gpu, p, model.eps))
             .transpose()?;
-        // A prediction block with routed experts of its own is left out;
-        // speculative decoding then drafts from lookups. Over several
+        // A prediction block with routed experts of its own, or over
+        // streams, stays on the host, which runs it for drafts. Over several
         // devices the block goes to the main one before the layers, so that
         // they are placed beside it.
         let upload_mtp = || {
             model
                 .mtp
                 .as_ref()
-                .filter(|m| m.layer.experts.is_none())
+                .filter(|m| m.layer.experts.is_none() && m.streams.is_none())
                 .map(|m| mtp::CudaMtp::upload(&gpu, m, model.eps))
                 .transpose()
         };
@@ -474,6 +521,7 @@ impl<'m> CudaModel<'m> {
             .fold(batch_rows(&gpu.kernels, context, prefill), usize::min);
         let mut shard_layers = Vec::new();
         let mut network = None;
+        let mut streams = None;
         let (embd, front, layers) = match moes {
             Some(_) => {
                 let layers = match &model.network {
@@ -484,12 +532,15 @@ impl<'m> CudaModel<'m> {
                     }
                     None => upload_experts_layers(&gpu, model)?,
                 };
+                if let Some(s) = &model.streams {
+                    streams = Some(CudaStreams::upload(&gpu, model, s)?);
+                }
                 // A tied head or a prediction block reads the table.
                 let device = tied
                     || model
                         .mtp
                         .as_ref()
-                        .is_some_and(|m| m.layer.experts.is_none());
+                        .is_some_and(|m| m.layer.experts.is_none() && m.streams.is_none());
                 let embd = match device {
                     true => Embeddings::Device(table()?),
                     false => Embeddings::Host,
@@ -579,6 +630,9 @@ impl<'m> CudaModel<'m> {
             folded: model.folded,
             layers,
             network,
+            streams,
+            taps: Vec::new(),
+            tap_window: None,
             shards,
             tensor,
             per_layer,
@@ -606,6 +660,7 @@ impl<'m> CudaModel<'m> {
                 moes,
                 &expert_visits(model),
                 placement.expert_cache,
+                placement.drafter_bytes,
             )?));
             if cuda.routes_on_host() {
                 model.page_in_experts();
@@ -636,6 +691,7 @@ impl<'m> CudaModel<'m> {
         moes: Vec<Moe<'m>>,
         visits: &[usize],
         cache: Option<usize>,
+        drafter: usize,
     ) -> Result<Offload<'m>, LoadError> {
         let (before, _) = self.gpu.ctx.memory_info().map_err(cuda_error)?;
         let mut state = self.new_dense_state().map_err(cuda_error)?;
@@ -645,7 +701,7 @@ impl<'m> CudaModel<'m> {
         let (free, _) = self.gpu.ctx.memory_info().map_err(cuda_error)?;
         // many small buffers take more than their bytes
         let state_bytes = state.work.size_bytes().max(before.saturating_sub(free));
-        let need = self.gpu.reserve;
+        let need = self.gpu.reserve + drafter;
         let mut budget = free.saturating_sub(need);
         let mut search = BudgetSearch::new(need);
         let mut placed = 0;
@@ -701,6 +757,7 @@ impl<'m> CudaModel<'m> {
                 .map(CudaExperts::score_rows)
                 .max()
                 .unwrap_or(0),
+            apart: moes.iter().any(experts::runs_apart),
         };
         ExpertWork::new(&self.gpu, &dims)
     }
@@ -730,6 +787,38 @@ impl<'m> CudaModel<'m> {
         }
     }
 
+    /// Whether passes of a few tokens are recorded into graphs: not with
+    /// Torque off, nor when key-value tiers read the blocks attention
+    /// picks back on the host.
+    fn records(&self) -> bool {
+        !self.eager && self.gpu.kv_tiers.is_none()
+    }
+
+    /// Where attention keeps its keys and values when off the device.
+    pub fn kv_tiers(&self) -> Option<&KvTiers> {
+        self.gpu.kv_tiers.as_ref()
+    }
+
+    /// What the key-value tiers of `state` did since it was made or its
+    /// last reset of them, over every layer.
+    pub fn tier_stats(&self, state: &mut CudaState, reset: bool) -> Option<TierStats> {
+        self.gpu.kv_tiers.as_ref()?;
+        let mut all = TierStats::default();
+        for (_, _, s) in self.device_layers(&mut state.work) {
+            if let layer::LayerState::Sparse(sparse::SparseState {
+                kv: sparse::SparseKv::Tiered(t),
+                ..
+            }) = s
+            {
+                all.add(&t.stats());
+                if reset {
+                    t.reset_stats();
+                }
+            }
+        }
+        Some(all)
+    }
+
     pub fn n_vocab(&self) -> usize {
         self.head().rows()
     }
@@ -755,7 +844,8 @@ impl<'m> CudaModel<'m> {
         };
         let per_layer = self.per_layer.as_ref().map_or(0, CudaPerLayer::size_bytes);
         let network = self.network.as_ref().map_or(0, CudaNetwork::size_bytes);
-        embd + output + layers + mtp + per_layer + network
+        let streams = self.streams.as_ref().map_or(0, CudaStreams::size_bytes);
+        embd + output + layers + mtp + per_layer + network + streams
     }
 
     /// Free and total device memory in bytes.
@@ -813,6 +903,9 @@ impl<'m> CudaModel<'m> {
         if let Some(net) = &self.network {
             work.net = Some(net.buffers(&self.gpu, &self.layers, rows)?);
         }
+        if let Some(s) = &self.streams {
+            work.streams = Some(s.buffers(&self.gpu, rows)?);
+        }
         for shard in &self.shards {
             let layers: Vec<&CudaLayer> = shard.layers.iter().collect();
             // no head there; the batch comes over whole, grid and all
@@ -868,13 +961,20 @@ impl<'m> CudaModel<'m> {
         self.prefill
     }
 
-    /// Most tokens a server hands a model split over several GPUs at once
-    /// while running a prompt: several batches, so that the first GPU runs
-    /// the next batch while the last finishes this one. The model cuts them
-    /// into the batches separate calls would run, so the results are the
-    /// same; the host holds their hidden rows meanwhile.
+    /// Most tokens a server hands the model at once while running a
+    /// prompt: over several GPUs several batches, so that the first GPU runs
+    /// the next batch while the last finishes this one; a tile of batches
+    /// where they run layer by layer (see `tiles.rs`); one batch otherwise.
+    /// The model cuts them into the batches separate calls would run, so
+    /// the results are the same; the host holds their hidden rows meanwhile.
     pub fn prefill_call(&self) -> usize {
-        PREFILL_CALL_BATCHES * self.prefill
+        if !self.shards.is_empty() {
+            return PREFILL_CALL_BATCHES * self.prefill;
+        }
+        match self.runs_tiles() {
+            true => self.tile_batches() * self.prefill,
+            false => self.prefill,
+        }
     }
 
     /// Device bytes held by `state`.
@@ -1056,10 +1156,10 @@ impl<'m> CudaModel<'m> {
         let d = self.n_embd;
         let mut out = Output {
             greedy: Vec::new(),
-            hidden: vec![0.0; tokens.len() * d],
+            hidden: vec![0.0; tokens.len() * self.hidden_width()],
             logits: Vec::new(),
         };
-        let passes = self.routes_on_host() && self.network.is_none();
+        let passes = self.routes_on_host() && self.network.is_none() && self.streams.is_none();
         if passes && since.is_none() && !all_rows && tokens.len() > MAX_BATCH {
             self.forward_passes(state, tokens, logits, &mut out)?;
             return Ok(out);
@@ -1077,7 +1177,20 @@ impl<'m> CudaModel<'m> {
                 batches(tokens, state.pos, since.is_none(), self.batch_rows()).collect()
             }
         };
-        let mut at = 0;
+        let tiled = match since {
+            None => self.tiled(&chunks),
+            Some(_) => 0,
+        };
+        if tiled > 0 {
+            let total = tokens.len();
+            self.forward_tiles(state, &chunks[..tiled], total, all_rows, logits, &mut out)?;
+            done = chunks[..tiled].iter().map(|c| c.len()).sum();
+            if done == total {
+                return Ok(out);
+            }
+        }
+        self.give_back_layers()?;
+        let mut at = tiled;
         while at < chunks.len() {
             // Two passes that read no logits run at once where they can.
             if let Some(o) = &self.overlap {
@@ -1116,7 +1229,8 @@ impl<'m> CudaModel<'m> {
             let recorded = n <= MAX_BATCH
                 && key.is_some()
                 && !self.routes_on_host()
-                && !self.eager
+                && self.streams.is_none()
+                && self.records()
                 && !self.unrecorded.get();
             let embed_on_device = self.front == 0 && matches!(self.embd, Embeddings::Device(_));
             let found = |state: &CudaState| state.steps.iter().position(|s| Some(s.key) == key);
@@ -1202,8 +1316,8 @@ impl<'m> CudaModel<'m> {
                     self.queue_head(&mut state.work.scratch, rows)?;
                     self.read_head(&state.work.scratch, m, logits, &mut out)?;
                 }
-                let hidden = &mut out.hidden[done * d..][..n * d];
-                state.work.scratch.h.values().copy_range_to(0, hidden)?;
+                let w = self.hidden_width();
+                self.read_hidden(&state.work, &mut out.hidden[done * w..][..n * w])?;
             }
             state.pos += n;
             done += n;
@@ -1245,6 +1359,69 @@ impl<'m> CudaModel<'m> {
         spare.swap(&mut state.work);
         copied?;
         state.pos += a.len() + b.len();
+        Ok(())
+    }
+
+    /// Values per token of the hidden rows a run returns: the head's input,
+    /// the taps, then what only the prediction block reads.
+    fn hidden_width(&self) -> usize {
+        self.n_embd * (1 + self.taps.len()) + self.host.mtp_streams_width()
+    }
+
+    /// Makes every run also return, in each hidden row after the final
+    /// state, the input the token mixer of each layer visit in `visits`
+    /// reads, as [`Model::set_taps`] does on the host. Only models whose
+    /// residual is kept as several streams have taps on CUDA.
+    pub fn set_taps(&mut self, visits: Vec<usize>) -> Result<(), LoadError> {
+        if self.streams.is_none() && !visits.is_empty() {
+            return Err(LoadError(
+                "taps run on CUDA only in models with a residual of several streams".into(),
+            ));
+        }
+        if visits.iter().any(|&v| v >= self.layers.len()) {
+            return Err(LoadError("a tap past the last layer".into()));
+        }
+        self.taps = visits;
+        Ok(())
+    }
+
+    /// Says that only the taps of a prompt's last `window` positions are
+    /// read, as by a drafter attending to that window: the batches before
+    /// them may then run in tiles, without taps.
+    pub fn set_tap_window(&mut self, window: Option<usize>) {
+        self.tap_window = window;
+    }
+
+    /// Copies the hidden rows of the batch just run in `work` to `out`, as
+    /// many as it holds.
+    fn read_hidden(&self, work: &Work, out: &mut [f32]) -> kinetic_cuda::Result<()> {
+        let (d, w) = (self.n_embd, self.host.mtp_streams_width());
+        let head = work.scratch.h.values();
+        let tapped = self.taps.len() * d;
+        if w == 0 && tapped == 0 {
+            return head.copy_range_to(0, out);
+        }
+        let n = out.len() / (d + tapped + w);
+        let (mut h, mut taps, mut wide) =
+            (vec![0.0; n * d], vec![0.0; n * tapped], vec![0.0; n * w]);
+        head.copy_range_to(0, &mut h)?;
+        let streams = work
+            .streams
+            .as_ref()
+            .expect("a state of a model with streams");
+        if tapped > 0 {
+            streams.read_taps(n, d, &mut taps)?;
+        }
+        if w > 0 {
+            streams.read(&mut wide)?;
+        }
+        for (r, row) in out.chunks_exact_mut(d + tapped + w).enumerate() {
+            row[..d].copy_from_slice(&h[r * d..][..d]);
+            for (j, plane) in taps.chunks_exact(n * d).enumerate() {
+                row[d * (1 + j)..][..d].copy_from_slice(&plane[r * d..][..d]);
+            }
+            row[d + tapped..].copy_from_slice(&wide[r * w..][..w]);
+        }
         Ok(())
     }
 
@@ -1416,6 +1593,24 @@ impl<'m> CudaModel<'m> {
         k.argmax(&s.logits, vocab, m, &mut s.greedy, stream)
     }
 
+    /// Queues the output head over `rows` of `h`, at most [`MAX_BATCH`],
+    /// into `logits`; `folded` takes the rows first when the head was
+    /// stored folded.
+    fn queue_rows_head(
+        &self,
+        h: &kinetic_cuda::GemvInput,
+        rows: Range<usize>,
+        folded: &mut kinetic_cuda::GemvInput,
+        logits: &mut DeviceBuffer<f32>,
+    ) -> kinetic_cuda::Result<()> {
+        let h = match &self.head_folding {
+            Some(f) => f.fold(&self.gpu, h, std::slice::from_mut(folded), rows.end)?,
+            None => h,
+        };
+        let (k, stream) = (&self.gpu.kernels, &self.gpu.stream);
+        k.gemv_rows(self.head(), self.n_vocab(), h, rows, logits, stream)
+    }
+
     /// Queues one pass over the batch in `work`, which holds `tokens`.
     fn queue(&self, work: &mut Work, tokens: &[u32], flow: Flow) -> kinetic_cuda::Result<()> {
         self.embed(work, tokens)?;
@@ -1443,7 +1638,7 @@ impl<'m> CudaModel<'m> {
             let offload = self.offload.as_ref().expect("a network has experts");
             let output_norm = &self.output_norm;
             // the network takes no part in a flow: a draft's pass records too
-            let record = work.batch.len() <= MAX_BATCH && !self.eager;
+            let record = work.batch.len() <= MAX_BATCH && self.records();
             return net.queue(
                 &self.gpu,
                 &self.layers,
@@ -1451,6 +1646,22 @@ impl<'m> CudaModel<'m> {
                 &mut offload.borrow_mut(),
                 output_norm,
                 record,
+            );
+        }
+        if let Some(st) = &self.streams {
+            let offload = self.offload.as_ref().expect("streams models have experts");
+            let tokens = work.batch.tokens().to_vec();
+            let record = work.batch.len() <= MAX_BATCH && self.records();
+            return st.queue(
+                &self.gpu,
+                self.host,
+                &self.layers,
+                work,
+                &mut offload.borrow_mut(),
+                &tokens,
+                flow,
+                record,
+                &self.taps,
             );
         }
         let n = work.batch.len();
@@ -1671,7 +1882,9 @@ fn upload_experts_layers(gpu: &Gpu, model: &Model) -> Result<Vec<CudaLayer>, Loa
                 .experts
                 .as_ref()
                 .map(|moe| {
-                    let next = model.layers.get(i + 1).and_then(|n| n.experts.as_ref());
+                    let next = model.layers[i + 1..]
+                        .iter()
+                        .find_map(|n| n.experts.as_ref());
                     CudaExperts::upload(gpu, moe, next.map(|n| &n.router), l.ffn.is_some())
                 })
                 .transpose()?;
@@ -1829,6 +2042,8 @@ fn routed_experts<'m>(model: &Model<'m>) -> Result<Option<Vec<Moe<'m>>>, LoadErr
         .collect();
     match moes.len() {
         0 => Ok(None),
+        // the input layers in a model with streams have no feed-forward
+        _ if model.streams.is_some() => Ok(Some(moes)),
         n if model.layers[model.layers.len() - n..]
             .iter()
             .all(|l| l.experts.is_some()) =>

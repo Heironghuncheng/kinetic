@@ -4,6 +4,7 @@ use std::sync::Arc;
 use kinetic_quant::Matrix;
 
 use super::folding::Folding;
+use super::sparse::Keep;
 use super::tree::{leading, Tree};
 
 mod bidirectional;
@@ -47,7 +48,7 @@ impl Rope {
     /// [`Rope::angles`] for a token at (time, row, column) `pos`, under the
     /// interleaved multimodal rotary of Qwen3-VL and Qwen3.5: pair `i` turns
     /// by `pos[i % 3]`.
-    fn grid_angles(&self, pos: [usize; 3]) -> Vec<(f32, f32)> {
+    pub(crate) fn grid_angles(&self, pos: [usize; 3]) -> Vec<(f32, f32)> {
         (0..self.dims / 2)
             .map(|i| {
                 let factor = self.factors.as_ref().map_or(1.0, |f| f[i]);
@@ -60,7 +61,7 @@ impl Rope {
             .collect()
     }
 
-    fn rotate(&self, x: &mut [f32], angles: &[(f32, f32)]) {
+    pub(crate) fn rotate(&self, x: &mut [f32], angles: &[(f32, f32)]) {
         let half = self.dims / 2;
         for (i, &(sin, cos)) in angles.iter().enumerate() {
             let (i, j) = match self.layout {
@@ -161,6 +162,11 @@ impl KvCache {
     /// Starts recording changes so [`KvCache::rollback`] can undo them.
     pub fn checkpoint(&mut self) {
         self.journal = Some(Vec::new());
+    }
+
+    /// Rows stored since the checkpoint, if one is open.
+    pub(super) fn since_checkpoint(&self) -> usize {
+        self.journal.as_ref().map_or(0, Vec::len)
     }
 
     /// Keeps `rows`, an increasing path through the rows stored since the
@@ -312,7 +318,27 @@ impl Attention<'_> {
         tree: Option<&Tree>,
         cache: &mut KvCache,
     ) -> Vec<f32> {
+        self.mix_keeping(p, n, pos0, grid, tree, cache, None)
+    }
+
+    /// [`Attention::mix`] in which each batch token attends only to the
+    /// positions `keep` leaves it.
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn mix_keeping(
+        &self,
+        p: Vec<Vec<f32>>,
+        n: usize,
+        pos0: usize,
+        grid: Option<&[[usize; 3]]>,
+        tree: Option<&Tree>,
+        cache: &mut KvCache,
+        keep: Option<&Keep>,
+    ) -> Vec<f32> {
         assert!(grid.is_none() || tree.is_none(), "grid positions in a tree");
+        assert!(
+            keep.is_none() || self.window.is_none(),
+            "a selection of positions in a window"
+        );
         let depth = |t: usize| tree.map_or(t, |tree| tree.depth(t));
         let hd = self.head_dim;
         let q_stride = self.q.rows;
@@ -374,6 +400,7 @@ impl Attention<'_> {
                     head,
                     &queries,
                     &slots,
+                    keep,
                     scratch,
                     &mut out[..queries.len() * hd],
                 )
@@ -443,6 +470,7 @@ impl Attention<'_> {
         head: usize,
         queries: &[Query],
         slots: &Slots,
+        keep: Option<&Keep>,
         scratch: &mut Scratch,
         out: &mut [f32],
     ) {
@@ -501,6 +529,9 @@ impl Attention<'_> {
                 }
             }
             scores.iter_mut().for_each(|s| *s *= scale);
+            if let Some(keep) = keep {
+                keep.mask(query.t, scores);
+            }
             softmax(scores);
             for run in runs.iter() {
                 let w = &scores[run.slot..run.slot + run.len];

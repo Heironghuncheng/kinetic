@@ -9,7 +9,7 @@ use kinetic_quant::{Matrix, TensorType};
 use super::{form, Gpu};
 use crate::blocks::{scale_offsets, Experts, Gating, Glu, Job, Moe};
 
-fn gpu() -> Option<Gpu> {
+pub(super) fn gpu() -> Option<Gpu> {
     let ctx = Context::new(Device::get(0).ok()?).ok()?;
     Gpu::new(ctx).ok()
 }
@@ -26,7 +26,7 @@ fn random_bytes(len: usize, seed: &mut u64) -> Vec<u8> {
 }
 
 /// Random blocks of `ty` with small f16 scales, for `count` experts.
-fn random_experts(
+pub(super) fn random_experts(
     ty: TensorType,
     rows: usize,
     cols: usize,
@@ -58,7 +58,7 @@ fn device_experts_equal_host_experts_bit_for_bit() {
         beta: 4.0,
         linear: 25.0,
     };
-    for (gate_ty, down_ty, glu, f) in [
+    let alike = [
         (EXPERT_TYPES[0], EXPERT_TYPES[3], Glu::Silu, 256),
         (EXPERT_TYPES[1], EXPERT_TYPES[2], Glu::Silu, 256),
         (TensorType::Q4K, TensorType::Q6K, Glu::Silu, 256),
@@ -79,9 +79,21 @@ fn device_experts_equal_host_experts_bit_for_bit() {
         (TensorType::IQ2XXS, TensorType::NVFP4, situ, 256),
         (TensorType::IQ2XS, TensorType::Q2_0, situ, 256),
         (TensorType::IQ3XXS, TensorType::IQ4NL, situ, 256),
-    ] {
+    ];
+    use TensorType::{IQ2S, IQ2XS, IQ2XXS, IQ3XXS, Q4K};
+    let apart = [
+        (IQ2XXS, IQ2XS, IQ2XS, Glu::Silu, 256),
+        (IQ2XS, Q4K, IQ3XXS, situ, 256),
+        (IQ2XS, IQ2S, IQ2S, Glu::Silu, 256),
+        (IQ2S, IQ2XXS, Q4K, situ, 256),
+    ];
+    let cases = alike
+        .into_iter()
+        .map(|(gate, down, glu, f)| (gate, gate, down, glu, f))
+        .chain(apart);
+    for (gate_ty, up_ty, down_ty, glu, f) in cases {
         let gate = random_experts(gate_ty, f, d, count, &mut seed);
-        let up = random_experts(gate_ty, f, d, count, &mut seed);
+        let up = random_experts(up_ty, f, d, count, &mut seed);
         let down = random_experts(down_ty, d, f, count, &mut seed);
         let router = vec![0u8; 4 * d * count];
         fn experts(ty: TensorType, data: &[u8], rows: usize, cols: usize) -> Experts<'_> {
@@ -97,7 +109,7 @@ fn device_experts_equal_host_experts_bit_for_bit() {
         let moe = Moe {
             router: Matrix::new(TensorType::F32, &router, count, d),
             gate: experts(gate_ty, &gate, f, d),
-            up: experts(gate_ty, &up, f, d),
+            up: experts(up_ty, &up, f, d),
             down: experts(down_ty, &down, d, f),
             n_used: 2,
             shared_gate: None,
@@ -156,11 +168,17 @@ fn device_experts_equal_host_experts_bit_for_bit() {
         let mut hq = DeviceBuffer::<i8>::new(&g.ctx, tokens * d).unwrap();
         let mut hd = DeviceBuffer::<f32>::new(&g.ctx, tokens * d / 16).unwrap();
         let (gate_dev, down_dev) = (form::device_type(gate_ty), form::device_type(down_ty));
-        super::quantize(k, gate_dev, &hs, tokens, d, &mut hq, &mut hd, stream).unwrap();
+        super::quantize(k, gate_dev, &hs, 0..tokens, d, &mut hq, &mut hd, stream).unwrap();
         let mut act = DeviceBuffer::<f32>::new(&g.ctx, a * f).unwrap();
+        let mut ups = DeviceBuffer::<f32>::new(&g.ctx, a * f).unwrap();
         let mut actq = DeviceBuffer::<i8>::new(&g.ctx, a * f).unwrap();
         let mut actd = DeviceBuffer::<f32>::new(&g.ctx, a * f / 16).unwrap();
         let mut out = DeviceBuffer::<f32>::new(&g.ctx, a * d).unwrap();
+        let scale_of = |first: usize| match first {
+            0 => 0,
+            _ if first == ge => 1,
+            _ => 2,
+        };
         let product = |ty, inputs, first, second, rows, cols| ExpertProduct {
             ty,
             groups: &groups,
@@ -172,22 +190,34 @@ fn device_experts_equal_host_experts_bit_for_bit() {
             second,
             rows,
             cols,
-            situ: match glu {
-                Glu::Silu => None,
-                Glu::Situ { beta, linear } => Some((beta, linear)),
-                Glu::Gelu => unreachable!("not among these cases"),
-            },
-            scales: scales.map(|at| (at, if second.is_some() { 0 } else { 2 })),
+            situ: situ_of(glu),
+            scales: scales.map(|at| (at, scale_of(first))),
             most: 3,
         };
         // SAFETY: the groups cover the four assignments, whose slots hold
         // the experts at these offsets and whose inputs are rows of `h`.
         unsafe {
             let x = Q8kRows { qs: &hq, ds: &hd };
-            let p = product(gate_dev, Some(&inputs), 0, Some(ge), f, d);
-            k.moe_product(&p, arena, &tables, &x, &mut act, stream)
-                .unwrap();
-            super::quantize(k, down_dev, &act, a, f, &mut actq, &mut actd, stream).unwrap();
+            let up_dev = form::device_type(up_ty);
+            if up_dev == gate_dev {
+                let p = product(gate_dev, Some(&inputs), 0, Some(ge), f, d);
+                k.moe_product(&p, arena, &tables, &x, &mut act, stream)
+                    .unwrap();
+            } else {
+                let p = product(gate_dev, Some(&inputs), 0, None, f, d);
+                k.moe_product(&p, arena, &tables, &x, &mut act, stream)
+                    .unwrap();
+                let mut uq = DeviceBuffer::<i8>::new(&g.ctx, tokens * d).unwrap();
+                let mut ud = DeviceBuffer::<f32>::new(&g.ctx, tokens * d / 16).unwrap();
+                super::quantize(k, up_dev, &hs, 0..tokens, d, &mut uq, &mut ud, stream).unwrap();
+                let xu = Q8kRows { qs: &uq, ds: &ud };
+                let p = product(up_dev, Some(&inputs), ge, None, f, d);
+                k.moe_product(&p, arena, &tables, &xu, &mut ups, stream)
+                    .unwrap();
+                k.moe_glu(&mut act, &ups, 0..a * f, situ_of(glu), stream)
+                    .unwrap();
+            }
+            super::quantize(k, down_dev, &act, 0..a, f, &mut actq, &mut actd, stream).unwrap();
             let x = Q8kRows {
                 qs: &actq,
                 ds: &actd,
@@ -198,7 +228,11 @@ fn device_experts_equal_host_experts_bit_for_bit() {
         }
         let got = out.to_vec().unwrap();
         let bits = |v: &[f32]| v.iter().map(|x| x.to_bits()).collect::<Vec<_>>();
-        assert_eq!(bits(&got), bits(&want), "{gate_ty}/{down_ty} {glu:?}");
+        assert_eq!(
+            bits(&got),
+            bits(&want),
+            "{gate_ty}/{up_ty}/{down_ty} {glu:?}"
+        );
     }
 }
 
@@ -383,5 +417,13 @@ fn experts_loaded_at_once_hold_their_bytes() {
             let got = &arena[slot * slot_bytes..][..len];
             assert!(got == &want[..len], "layer {l} expert {e}");
         }
+    }
+}
+
+fn situ_of(glu: Glu) -> Option<(f32, f32)> {
+    match glu {
+        Glu::Silu => None,
+        Glu::Situ { beta, linear } => Some((beta, linear)),
+        Glu::Gelu => unreachable!("not among these cases"),
     }
 }

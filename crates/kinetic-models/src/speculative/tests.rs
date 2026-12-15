@@ -157,6 +157,16 @@ impl Drafter<Toy> for Zeros {
     }
 }
 
+/// [`Zeros`] that counts how often it was asked.
+struct Asked(usize);
+
+impl Drafter<Toy> for Asked {
+    fn propose(&mut self, _model: &Toy, _context: &[u32], limit: usize) -> Vec<u32> {
+        self.0 += 1;
+        vec![0; limit]
+    }
+}
+
 const PROMPT: [u32; 8] = [1, 2, 3, 1, 2, 3, 1, 2];
 const N: usize = 40;
 
@@ -263,6 +273,46 @@ fn ensemble_scores_follow_the_hits() {
     assert_eq!(tokens, plain(&mut Greedy));
     let scores = decoder.drafter.scores();
     assert!(scores[1] > scores[0] + 0.3, "{scores:?}");
+}
+
+/// Slow to draft, and counts how often it was asked.
+struct Slow(std::rc::Rc<std::cell::Cell<usize>>);
+
+impl Drafter<Toy> for Slow {
+    fn propose(&mut self, _model: &Toy, _context: &[u32], limit: usize) -> Vec<u32> {
+        self.0.set(self.0.get() + 1);
+        std::thread::sleep(std::time::Duration::from_millis(1));
+        vec![0; limit]
+    }
+}
+
+/// Never has a draft.
+struct Silent;
+
+impl Drafter<Toy> for Silent {
+    fn propose(&mut self, _model: &Toy, _context: &[u32], _limit: usize) -> Vec<u32> {
+        Vec::new()
+    }
+}
+
+/// A dear source is asked now and then while a cheap one drafts further
+/// than it does, and every step where the cheap one has nothing.
+#[test]
+fn a_dear_source_is_asked_where_cheap_ones_fall_short() {
+    fn asked(cheap: Box<dyn Drafter<Toy>>) -> usize {
+        let count = std::rc::Rc::default();
+        let slow = Box::new(Slow(std::rc::Rc::clone(&count)));
+        let mut ensemble = Ensemble::new(vec![slow as Box<dyn Drafter<Toy>>, cheap]);
+        let mut context = PROMPT.to_vec();
+        for _ in 0..64 {
+            ensemble.propose_tree(&Toy, &context, 4);
+            context.push(argmax(&toy_logits(&context)));
+        }
+        count.get()
+    }
+    let seldom = asked(Box::new(Greedier));
+    assert!(seldom <= 8, "asked {seldom} times");
+    assert_eq!(asked(Box::new(Silent)), 64);
 }
 
 /// Sources that disagree make trees; verifying them whole keeps greedy and
@@ -445,4 +495,20 @@ fn drafts_that_never_pay_cost_no_pass() {
         let (tokens, passes, _) = speculative(&mut Greedy, &mut decoder);
         assert_eq!((tokens, passes), (plain(&mut Greedy), N), "ratio {ratio}");
     }
+}
+
+/// Once its drafts are judged unable to pay, a dear drafter is asked for
+/// them only now and then, so a plain step pays nothing for drafting.
+#[test]
+fn a_dear_drafter_whose_drafts_cannot_pay_is_seldom_asked() {
+    let linear: Vec<f32> = (2..=N).map(|r| r as f32).collect();
+    let mut decoder = Decoder::new(Asked(0));
+    decoder.costs = Costs::fixed(&linear);
+    // drafting as long as a plain step
+    decoder
+        .costs
+        .record_drafting(std::time::Duration::from_secs(1));
+    let (tokens, passes, _) = speculative(&mut Greedy, &mut decoder);
+    assert_eq!((tokens, passes), (plain(&mut Greedy), N));
+    assert!(decoder.drafter.0 <= 2, "asked {} times", decoder.drafter.0);
 }

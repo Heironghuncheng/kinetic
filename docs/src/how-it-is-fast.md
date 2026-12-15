@@ -40,8 +40,9 @@ kept      n      +      1      ;      \n         4 accepted + 1 = 5 tokens, 1 pa
 
 ### Where the guesses come from
 
-RAD-1 needs no separate draft model. It runs several cheap sources side by
-side and lets whichever has lately been right most propose the next draft:
+RAD-1 needs no separate draft model, though it uses one a model has. It runs
+several sources side by side and lets whichever has lately been right most
+propose the next draft:
 
 - **The context.** The tokens that followed the last occurrence of the
   current few tokens, as in prompt lookup decoding. Right whenever the
@@ -55,6 +56,22 @@ side and lets whichever has lately been right most propose the next draft:
   from the model's hidden state, in the spirit of Medusa (Cai et al., 2024)
   and EAGLE (Li et al., 2024). `kinetic info` shows `prediction yes` for such
   files.
+- **A drafter published for the model.** Some models have block drafters
+  trained for them that read the model's hidden states after a few of its
+  layers and propose a whole block of tokens in one pass. Kinetic runs
+  DFlash2 drafters (the method of the DFlash2 report, with SGLang and
+  SpecForge as the reference implementation), such as RadixArk's
+  `Qwen4-35B-A3B-Dflash2` for Qwen4-35B-A3B: five layers wrapped in short
+  convolutions along the block, the model's own output head for each row's
+  best candidates, and a small selector that picks a path through them. On
+  a CUDA GPU it runs beside the model on the same device. A drafter file
+  whose name contains `dflash2` beside the model is found by itself;
+  `--model-draft <FILE>` names one. `scripts/dflash2_to_gguf.py` converts
+  the published safetensors to one GGUF file, and
+  `kinetic quantize <file> <out> Q8_0` makes the Q8_0 copy to use: half
+  the size, and the same drafts on a GPU, which runs BF16 weights as Q8_0.
+  The drafter reads, after each of its target layers, the input the next
+  layer's token mixer takes from the model's residual streams.
 
 A draft can branch into a tree of alternatives, all checked in the same
 pass, with each row seeing only its own path (as in SpecInfer, Miao et al.,
@@ -241,6 +258,70 @@ its loop once per pass, so those come first.
 
 See [Devices and offload](devices.md) for what runs where.
 
+## XLC-1
+
+Exact long context. Some models attend to only part of their context:
+Qwen4's sparse attention scores blocks of four positions with a small
+indexer and lets each token attend to its 512 best blocks and its own. The
+keys and values of the whole context are then read sparsely, the way a
+mixture-of-experts layer reads its experts, and XLC-1 keeps them the way
+Flywheel keeps experts:
+
+```text
+GPU memory    [ index keys of every block ][ cache of the blocks attention picks ]
+system RAM    [ keys and values of every block, as many as fit             ]
+disk          [ the rest, in a file next to the system's temporary files    ]
+
+per layer     the indexer scores every block on the GPU
+              picked blocks in the cache  -> attention reads them there
+              picked blocks not there     -> copied in first, from RAM or the file
+              the batch's new rows        -> copied out to RAM
+```
+
+The model makes the selection, and attention reads the values it picks, so
+nothing is approximated: given the same blocks, attention reads the same
+bits, and a run with XLC-1 gives exactly the tokens of a run with every key
+and value on the GPU. The cache keeps the blocks used last, a block used
+often for a little longer, and prompts run in batches whose picked blocks
+fit it together; a batch whose tokens pick more than the cache holds goes
+to attention in smaller groups of tokens, which changes no bit either.
+
+On a 36K-token prompt with a cache of 3,931 blocks per layer, under half
+of the context, 75% of the blocks the prompt picked were already on the
+GPU and 92-98% of those the answers picked; the answers to five questions
+were the same tokens as with everything on the GPU. The prompt ran at
+about half the speed, as each batch waits for its blocks to arrive.
+
+XLC-1 turns on by itself when the keys and values would take more than a
+quarter of the GPU's memory, and `--off xlc-1` keeps them on the GPU.
+`--kv-dir` says where the file goes. Offloading the keys and values of
+block-sparse attention is known: ShadowKV, Quest, RetrievalAttention and
+InfiniteHiP keep them off the GPU and fetch the blocks they select, but
+select with their own estimate to approximate dense attention. Here the
+selection is the model's own, so the result is the model's exactly.
+
+Keys and values may also be kept rounded in RAM and on disk, to fit far
+longer contexts: rotated by a Hadamard transform and balanced by scales per
+channel and per position as in KVarN (Muller et al., 2026), then stored in
+two bits or as ternary values with a scale per group (VidKV, Tao et al.,
+2025, rounds values to ternary). This changes the answers, so it is never
+on by default, and receipts record it. It is experimental. Measured on the
+same 36K-token prompt and five questions, greedy:
+
+| `--kv-store` | keys, values | bytes per token, 10 layers | right answers | same tokens as exact |
+| --- | --- | ---: | ---: | ---: |
+| exact | f16, f16 | 20,480 | 5 of 5 | 5 of 5 |
+| `q8-ternary` | 8 bits, ternary | 6,560 | 5 of 5 | 2 of 5 |
+| `kvarn2` | 2 bits, 2 bits | 3,120 | 5 of 5 | 0 of 5 |
+| `kvarn2-ternary` | 2 bits, ternary | 2,800 | 5 of 5 | 1 of 5 |
+| `ternary` | ternary, ternary | 2,480 | 0 of 4 | 0 of 4 |
+
+Ternary keys lose the facts: the model answers that the text never says
+them. Keys in two bits keep them, and rounded values cost far less than
+rounded keys. The other stores reword answers but keep the facts. The
+rounded blocks are decoded on the CPU over all cores as they are copied,
+which kept the prompt as fast as the exact one.
+
 ## References
 
 - Leviathan, Kalman, Matias. *Fast Inference from Transformers via
@@ -261,6 +342,18 @@ See [Devices and offload](devices.md) for what runs where.
   [arXiv:2412.19437](https://arxiv.org/abs/2412.19437)
 - Saxena. *Prompt Lookup Decoding.* 2023.
   [github.com/apoorvumang/prompt-lookup-decoding](https://github.com/apoorvumang/prompt-lookup-decoding)
+- Sun et al. *ShadowKV: KV Cache in Shadows for High-Throughput Long-Context
+  LLM Inference.* 2024. [arXiv:2410.21465](https://arxiv.org/abs/2410.21465)
+- Tang et al. *Quest: Query-Aware Sparsity for Efficient Long-Context LLM
+  Inference.* ICML 2024. [arXiv:2406.10774](https://arxiv.org/abs/2406.10774)
+- Liu et al. *RetrievalAttention: Accelerating Long-Context LLM Inference via
+  Vector Retrieval.* 2024. [arXiv:2409.10516](https://arxiv.org/abs/2409.10516)
+- Lee et al. *InfiniteHiP: Extending Language Model Context Up to 3 Million
+  Tokens on a Single GPU.* 2025. [arXiv:2502.08910](https://arxiv.org/abs/2502.08910)
+- Muller et al. *KVarN: Variance-Normalized KV-Cache Quantization Mitigates
+  Error Accumulation in Reasoning Tasks.* 2026. [arXiv:2606.03458](https://arxiv.org/abs/2606.03458)
+- Tao et al. *Plug-and-Play 1.x-Bit KV Cache Quantization for Video Large
+  Language Models (VidKV).* 2025. [arXiv:2503.16257](https://arxiv.org/abs/2503.16257)
 - Kwon et al. *Efficient Memory Management for Large Language Model Serving
   with PagedAttention* (vLLM). SOSP 2023. [arXiv:2309.06180](https://arxiv.org/abs/2309.06180)
 - Zheng et al. *SGLang: Efficient Execution of Structured Language Model

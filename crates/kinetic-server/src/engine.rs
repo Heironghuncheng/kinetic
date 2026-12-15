@@ -5,6 +5,7 @@ use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock, PoisonError};
 use std::time::Duration;
 
+use kinetic_audio::AudioEncoder;
 use kinetic_gguf::Gguf;
 use kinetic_grammar::{Grammar, Vocabulary};
 use kinetic_models::speculative::dry_breakers;
@@ -13,15 +14,17 @@ use kinetic_vision::VisionEncoder;
 use serde_json::{Map, Value};
 
 use crate::backend::{Backend, Job, PromptImage, Timings};
+use crate::console::{layout, Requests, Watch};
+use crate::hearing::{Hearing, AUDIO_PLACEHOLDERS};
 use crate::logprobs::TextLogprobs;
-use crate::metrics::{Load, Slot, Stats};
+use crate::metrics::{Live, Load, Slot, Stats};
 use crate::model_info::ModelInfo;
 use crate::receipt::Receipts;
 use crate::template::ChatTemplate;
 use crate::text::{opens_thinking, Split, StopStrings, ThinkSplitter};
 use crate::tool_calls::{self, ToolCall, ToolSplitter};
 use crate::tool_grammar;
-use crate::{Logprobs, Sampling};
+use crate::{Follow, Logprobs, Sampling};
 
 /// Tokens that end a turn in common chat formats, besides the model's EOS.
 const END_OF_TURN: &[&str] = &[
@@ -49,6 +52,8 @@ const IMAGE_PLACEHOLDERS: &[(&str, Option<[&str; 2]>)] = &[
     ("<|image_pad|>", None),
     // gemma 4, as llama.cpp's mtmd wraps it
     ("<|image|>", Some(["<|image>", "<image|>"])),
+    // lfm3, whose template writes the markers around it
+    ("<|image|>", None),
 ];
 
 /// A request the engine cannot serve as asked.
@@ -72,6 +77,8 @@ pub struct Prompt {
     pub thinking: Option<bool>,
     /// Image files, in the order the text places them.
     pub images: Vec<Vec<u8>>,
+    /// WAV files, in the order the text places them.
+    pub audio: Vec<Vec<u8>>,
     /// The tools the model may call; calls in the output are split off
     /// unless this is empty.
     pub tools: Vec<Value>,
@@ -84,6 +91,7 @@ impl Prompt {
             text: text.into(),
             thinking: None,
             images: Vec::new(),
+            audio: Vec::new(),
             tools: Vec::new(),
         }
     }
@@ -152,6 +160,7 @@ pub struct Engine<'a> {
     /// Built on the first constrained request; it walks every token.
     vocab: OnceLock<Vocabulary>,
     vision: Option<Vision<'a>>,
+    hearing: Option<Hearing<'a>>,
     info: ModelInfo,
     slots: usize,
     /// Idle backends with their slot ids.
@@ -164,6 +173,11 @@ pub struct Engine<'a> {
     drafts: AtomicU64,
     zero_wait: bool,
     receipts: Option<Receipts>,
+    /// The layers and tensors and where the backend put them, when it says.
+    layout: Option<Value>,
+    watch: Option<Arc<Watch>>,
+    device: Option<String>,
+    finished: Requests,
 }
 
 struct Vision<'a> {
@@ -210,6 +224,8 @@ impl<'a> Engine<'a> {
             }
         }
 
+        let layout = layout(gguf, |tensor| backend.place(tensor));
+        let watch = backend.watch();
         Ok(Engine {
             name: name.into(),
             tokenizer,
@@ -221,6 +237,7 @@ impl<'a> Engine<'a> {
             context_length,
             vocab: OnceLock::new(),
             vision: None,
+            hearing: None,
             info: ModelInfo::new(gguf),
             slots: 1,
             free: Mutex::new(vec![(0, backend)]),
@@ -230,7 +247,43 @@ impl<'a> Engine<'a> {
             drafts: AtomicU64::new(0),
             zero_wait: true,
             receipts: None,
+            layout,
+            watch,
+            device: None,
+            finished: Requests::default(),
         })
+    }
+
+    /// Names the device the model runs on, as the console shows it.
+    pub fn with_device(mut self, device: impl Into<String>) -> Self {
+        self.device = Some(device.into());
+        self
+    }
+
+    /// The device the model runs on, if named.
+    pub fn device(&self) -> Option<&str> {
+        self.device.as_deref()
+    }
+
+    /// The model's layers and tensors and where each one lives, when the
+    /// backend says where it put them.
+    pub(crate) fn layout(&self) -> Option<&Value> {
+        self.layout.as_ref()
+    }
+
+    /// What the backend shows of its work, if it shows any.
+    pub(crate) fn watch(&self) -> Option<&Watch> {
+        self.watch.as_deref()
+    }
+
+    /// Current speeds and counts since start.
+    pub(crate) fn live(&self) -> Live {
+        self.stats.live(std::time::Instant::now())
+    }
+
+    /// The last requests finished.
+    pub(crate) fn finished(&self) -> &Requests {
+        &self.finished
     }
 
     /// Lets requests ask for receipts, made with `receipts`.
@@ -444,6 +497,32 @@ impl<'a> Engine<'a> {
         self.vision.is_some()
     }
 
+    /// Lets prompts carry sound, which `encoder` turns into rows of the
+    /// model's embeddings.
+    pub fn with_audio(mut self, encoder: AudioEncoder<'a>) -> Result<Self, RequestError> {
+        let bos = self.tokenizer.bos();
+        let placeholder = AUDIO_PLACEHOLDERS
+            .iter()
+            .find_map(|text| {
+                let ids = self.tokenizer.encode(text, true);
+                match ids.strip_prefix(bos.as_slice()).unwrap_or(&ids) {
+                    &[id] => Some(id),
+                    _ => None,
+                }
+            })
+            .ok_or_else(|| RequestError("the model has no token for sound".into()))?;
+        self.hearing = Some(Hearing {
+            encoder,
+            placeholder,
+        });
+        Ok(self)
+    }
+
+    /// Whether prompts may carry sound.
+    pub fn hears_audio(&self) -> bool {
+        self.hearing.is_some()
+    }
+
     /// The model's name as clients see it.
     pub fn name(&self) -> &str {
         &self.name
@@ -502,6 +581,7 @@ impl<'a> Engine<'a> {
             thinking: Some(opens_thinking(&text)),
             text,
             images: Vec::new(),
+            audio: Vec::new(),
             tools,
         })
     }
@@ -552,7 +632,7 @@ impl<'a> Engine<'a> {
         on_delta: &mut dyn FnMut(&Split, usize) -> bool,
     ) -> Result<Completion, RequestError> {
         let ids = self.encode(&prompt.text);
-        self.complete_tokens_inner(ids, prompt, request, logprobs, true, on_delta)
+        self.complete_tokens_inner(ids, prompt, request, logprobs, true, None, on_delta)
     }
 
     /// [`Engine::complete_with_logprobs`] after prompt tokens already
@@ -565,9 +645,32 @@ impl<'a> Engine<'a> {
         logprobs: Option<&Logprobs>,
         on_delta: &mut dyn FnMut(&Split, usize) -> bool,
     ) -> Result<Completion, RequestError> {
-        self.complete_tokens_inner(ids, prompt, request, logprobs, false, on_delta)
+        self.complete_tokens_inner(ids, prompt, request, logprobs, false, None, on_delta)
     }
 
+    /// [`Engine::complete_tokens`] along `follow`, such as the output of a
+    /// receipt, a pass of the model taking as many of its tokens as a pass
+    /// verifies of a draft. What comes out is what decoding gives, up to
+    /// where `follow` ends the run.
+    pub fn complete_along(
+        &self,
+        ids: Vec<u32>,
+        request: &Request,
+        follow: &Follow,
+    ) -> Result<Completion, RequestError> {
+        let prompt = Prompt::raw("");
+        self.complete_tokens_inner(
+            ids,
+            &prompt,
+            request,
+            None,
+            false,
+            Some(follow),
+            &mut |_, _| true,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
     fn complete_tokens_inner(
         &self,
         mut ids: Vec<u32>,
@@ -575,12 +678,19 @@ impl<'a> Engine<'a> {
         request: &Request,
         logprobs: Option<&Logprobs>,
         visible_logprobs: bool,
+        follow: Option<&Follow>,
         on_delta: &mut dyn FnMut(&Split, usize) -> bool,
     ) -> Result<Completion, RequestError> {
         if ids.is_empty() {
             return Err(RequestError("the prompt is empty".into()));
         }
-        let images = self.place_images(&prompt.images, &mut ids)?;
+        let mut images = self.place_images(&prompt.images, &mut ids)?;
+        if !prompt.audio.is_empty() {
+            let hearing = self.hearing.as_ref().ok_or_else(|| {
+                RequestError("the model was started without an audio projector (--mmproj)".into())
+            })?;
+            hearing.place(&prompt.audio, &mut ids, &mut images)?;
+        }
         let room = self.context_length.saturating_sub(ids.len());
         if room == 0 {
             return Err(RequestError(format!(
@@ -640,14 +750,14 @@ impl<'a> Engine<'a> {
             grammar: request.grammar.as_deref().zip(vocab),
             images: &images,
             logprobs,
+            follow,
         };
         let mut count = 0;
         let timings = self.on_backend(&ids, |slot, backend| {
             self.stats
                 .start(slot, request, prompt.text.clone(), max_tokens);
             let timings = backend.generate(&ids, &job, &mut |tokens| {
-                self.stats
-                    .update(slot, |s| s.decoded = generated + tokens.len());
+                self.stats.emitted(slot, generated + tokens.len());
                 for &t in tokens {
                     generated += 1;
                     output_ids.push(t);
@@ -665,7 +775,7 @@ impl<'a> Engine<'a> {
                         (finish, cut) = (Finish::Stop, true);
                         return false;
                     }
-                    if !open {
+                    if !open || follow.is_some_and(|f| f.ends_at(generated - 1, t)) {
                         return false;
                     }
                 }
@@ -782,7 +892,11 @@ impl Engine<'_> {
             return 0;
         }
         let ids = self.encode(&prompt.text);
-        if !prompt.images.is_empty() || ids.is_empty() || ids.len() >= self.context_length {
+        if !prompt.images.is_empty()
+            || !prompt.audio.is_empty()
+            || ids.is_empty()
+            || ids.len() >= self.context_length
+        {
             return 0;
         }
         let me = self.drafts.fetch_add(1, Ordering::SeqCst) + 1;

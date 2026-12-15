@@ -10,6 +10,8 @@ use crate::Device;
 pub enum Tech {
     #[value(name = "rad1", alias = "rad-1")]
     Rad1,
+    #[value(name = "xlc1", alias = "xlc-1")]
+    Xlc1,
     WarmStart,
     ZeroWait,
     Shortlist,
@@ -20,8 +22,9 @@ pub enum Tech {
 }
 
 impl Tech {
-    pub const ALL: [Tech; 7] = [
+    pub const ALL: [Tech; 8] = [
         Tech::Rad1,
+        Tech::Xlc1,
         Tech::WarmStart,
         Tech::ZeroWait,
         Tech::Shortlist,
@@ -33,6 +36,7 @@ impl Tech {
     pub fn name(self) -> &'static str {
         match self {
             Tech::Rad1 => "RAD-1",
+            Tech::Xlc1 => "XLC-1",
             Tech::WarmStart => "Warm Start",
             Tech::ZeroWait => "Zero Wait",
             Tech::Shortlist => "Shortlist",
@@ -49,6 +53,7 @@ impl Tech {
             Tech::ZeroWait | Tech::Convoy => matches!(device, Device::Cpu | Device::Cuda),
             Tech::Shortlist => device == Device::Cpu,
             Tech::Torque => matches!(device, Device::Cuda | Device::Vulkan),
+            Tech::Xlc1 => device == Device::Cuda,
             Tech::Coopmat => device == Device::Vulkan,
         }
     }

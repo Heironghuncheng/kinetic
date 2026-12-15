@@ -4,6 +4,7 @@ use std::rc::Rc;
 use crate::device::Device;
 use crate::driver::{self, Api, CuContext};
 use crate::error::Result;
+use crate::graph::legacy_call;
 
 /// `CUDA_ERROR_PEER_ACCESS_ALREADY_ENABLED`: another context of this
 /// process asked first, which is as good.
@@ -107,6 +108,7 @@ impl Context {
     /// Waits for all work in this context.
     pub fn synchronize(&self) -> Result<()> {
         let api = self.enter()?;
+        let _apart = legacy_call();
         // SAFETY: no arguments; this context is current.
         api.check("cuCtxSynchronize", unsafe { (api.ctx_synchronize)() })
     }

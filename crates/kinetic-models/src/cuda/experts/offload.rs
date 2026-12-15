@@ -4,8 +4,10 @@ use std::time::Instant;
 use kinetic_cuda::{DeviceBuffer, Event, ExpertArena, ExpertTables, PinnedBuffer, Stream};
 
 use super::cache::{ExpertCache, SlotLayout};
+use super::lend::Lent;
 use super::place::Place;
 use super::plan::{self, Plan};
+use super::ring::Ring;
 use super::stats::Stats;
 use super::Gpu;
 use crate::blocks::{Job, Moe};
@@ -82,8 +84,12 @@ pub(in crate::cuda) struct Offload<'m> {
     pub(super) layouts: Vec<SlotLayout>,
     pub(super) tables: ExpertTables,
     pub(super) arenas: Vec<DeviceBuffer<u8>>,
-    /// [`TRANSIT_SLOTS`] slots of the staging region's size.
+    /// [`TRANSIT_SLOTS`] slots of the staging region's size, and the ring
+    /// large batches use them as.
     pub(super) transit: DeviceBuffer<u8>,
+    pub(super) ring: Ring,
+    /// Fewest tokens of a batch whose layers stream through the ring.
+    pub(super) stream_from: usize,
     pub(super) cache: ExpertCache,
     pub(super) staging: Staging,
     pub(super) costs: Costs,
@@ -93,6 +99,9 @@ pub(in crate::cuda) struct Offload<'m> {
     pub stats: Stats,
     /// Per layer and expert, how many batches picked it.
     pub(super) usage: Vec<u32>,
+    /// Per layer, the experts the last token of its latest batch picked,
+    /// as the host read them back to route.
+    pub latest: Vec<Vec<u32>>,
     /// The experts predicted for the layer about to run.
     pub(super) predicted: Vec<u32>,
     /// Experts to copy into a cache slot reserved for them, by layer, and
@@ -108,6 +117,20 @@ pub(in crate::cuda) struct Offload<'m> {
     /// When the cache holds every expert, each layer's slot per expert, and
     /// routing stays on the device.
     pub(super) resident: Option<Vec<DeviceBuffer<u32>>>,
+    /// What runs after a layer, whose experts are copied ahead.
+    pub next: Next,
+    /// Whole layers in the memory of the cache, while a long prompt runs.
+    pub(super) lent: Option<Lent>,
+}
+
+/// What runs after a layer of a batch: the next layer of the batch, the
+/// same layer of the next batch where batches run layer by layer, or
+/// neither soon enough to copy experts ahead for it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(in crate::cuda) enum Next {
+    Layer,
+    Batch,
+    Other,
 }
 
 impl<'m> Offload<'m> {
@@ -153,12 +176,15 @@ impl<'m> Offload<'m> {
         };
         let mut off = Offload {
             usage: vec![0; moes.len() * n_experts],
+            latest: vec![Vec::new(); moes.len()],
             cache: ExpertCache::new(&slots, pool_of, n_experts),
             moes,
             layouts,
             tables: ExpertTables::new(&gpu.ctx).map_err(err)?,
             arenas,
             transit,
+            ring: Ring::new(gpu, n_experts).map_err(err)?,
+            stream_from: super::ring::STREAM_FROM,
             staging,
             costs: Costs::default(),
             expected_host: 0.0,
@@ -174,6 +200,8 @@ impl<'m> Offload<'m> {
                 Event::new(&gpu.ctx).map_err(err)?,
             ],
             resident: None,
+            next: Next::Layer,
+            lent: None,
         };
         off.costs = off.measure_costs(gpu).map_err(err)?;
         off.plan.host_rate = 1.0 / off.costs.host;
@@ -221,8 +249,27 @@ impl<'m> Offload<'m> {
         Ok(tables)
     }
 
+    /// Makes every copy look cheaper than running an expert on the host.
+    #[cfg(test)]
+    pub(super) fn favour_copies(&mut self) {
+        self.costs = Costs {
+            host: 1.0,
+            host_per_token: 1.0,
+            copy: 0.0,
+            slowdown: 1.0,
+        };
+    }
+
     pub fn n_experts(&self) -> usize {
         self.moes[0].n_experts()
+    }
+
+    /// Whether expert `e` of layer `l` is in the device cache, its copy
+    /// done.
+    pub fn on_device(&self, l: usize, e: usize) -> bool {
+        self.cache
+            .slot(l, e)
+            .is_some_and(|slot| !self.cache.is_pending(l, slot))
     }
 
     pub fn arena(&self, layer: usize) -> ExpertArena<'_> {

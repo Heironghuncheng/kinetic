@@ -2,6 +2,7 @@
 //! --image rainbow -n <size>` on the CPU.
 //!
 //! KINETIC_TEST_GEMMA4_MMPROJ=gemma-4-E2B-it-mmproj.gguf cargo test --release -p kinetic-vision -- --ignored
+//! KINETIC_TEST_LFM3VL_MMPROJ=mmproj-LFM3-VL-2B-Q8_0.gguf cargo test --release -p kinetic-vision -- --ignored
 
 use kinetic_gguf::GgufFile;
 use kinetic_vision::{Pixels, VisionEncoder};
@@ -66,4 +67,33 @@ fn gemma4v_matches_llama_cpp() {
     }
     let sum: f64 = e.rows.iter().map(|&v| v as f64).sum();
     assert!((sum - -4539.47).abs() < 10.0, "sum {sum}");
+}
+
+#[test]
+#[ignore = "needs KINETIC_TEST_LFM3VL_MMPROJ"]
+fn lfm3vl_matches_llama_cpp() {
+    let path = std::env::var("KINETIC_TEST_LFM3VL_MMPROJ").expect("set KINETIC_TEST_LFM3VL_MMPROJ");
+    let file = GgufFile::open(path).unwrap();
+    let encoder = VisionEncoder::load(&file).unwrap();
+    assert_eq!(encoder.n_embd_out(), 2048);
+    let e = encoder.encode(&rainbow(512)).unwrap();
+    assert_eq!((e.width, e.height), (16, 16));
+    // llama.cpp b13077 on the CPU with mmproj-LFM3-VL-2B-Q8_0: first and
+    // last three values of the first and last token, and the sum of all
+    // 524288; measured here within 0.002 and 1.7
+    let d = 2048;
+    let want = [
+        (0, [0.0347, -0.0067, 0.0085]),
+        (d - 3, [0.0254, -0.0326, -0.0315]),
+        (255 * d, [-0.0100, 0.0883, 0.0024]),
+        (256 * d - 3, [-0.0001, 0.0071, 0.0005]),
+    ];
+    for (at, values) in want {
+        for (i, w) in values.into_iter().enumerate() {
+            let got = e.rows[at + i];
+            assert!((got - w).abs() < 5e-3, "value {}: {got} vs {w}", at + i);
+        }
+    }
+    let sum: f64 = e.rows.iter().map(|&v| v as f64).sum();
+    assert!((sum - -10.50).abs() < 5.0, "sum {sum}");
 }

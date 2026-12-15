@@ -82,6 +82,8 @@ impl VulkanLayer {
             Mixer::Mamba2(_) | Mixer::Parallel(_) => {
                 return Err(unsupported("Mamba-2 and parallel token mixers"))
             }
+            Mixer::Sparse(_) => return Err(unsupported("attention over indexed positions")),
+            Mixer::Ngram(_) => return Err(unsupported("hashed n-gram inputs")),
         };
         if l.output_scale.is_some() {
             return Err(unsupported("layer output scales"));

@@ -5,6 +5,7 @@ use kinetic_models::speculative::{Decoder, Drafter, Greedy, Policy, Sampler, Tar
 
 use crate::backend::{Job, Timings};
 use crate::constrained::Constrained;
+use crate::follow::Judging;
 
 /// Prompt tokens per forward pass on the CPU; bounds the activations of
 /// long prompts. Prompts are cut at multiples of a backend's chunk, which is
@@ -43,7 +44,7 @@ pub trait Run<M: Target> {
 }
 
 /// Runs `job` on `backend` with greedy choice, seeded sampling or a
-/// grammar, as the job asks.
+/// grammar, as the job asks, or judging the tokens it follows.
 pub fn generate<M: Target, B: Run<M>>(
     backend: &mut B,
     prompt: &[u32],
@@ -59,6 +60,14 @@ pub fn generate<M: Target, B: Run<M>>(
             None => sampler,
         }
     };
+    if let Some(follow) = job.follow.filter(|f| f.judges()) {
+        let grammar = job
+            .grammar
+            .map(|(g, vocab)| Constrained::new(g, vocab, prompt.len(), None));
+        let sampler = Sampler::new(job.sampling.clone());
+        let mut policy = Judging::new(follow, sampler, grammar, prompt.len());
+        return backend.run(prompt, job, &mut policy, emit);
+    }
     if let Some((grammar, vocab)) = job.grammar {
         let mut policy = Constrained::new(grammar, vocab, prompt.len(), (!greedy).then(sampler));
         return backend.run(prompt, job, &mut policy, emit);
@@ -141,6 +150,8 @@ pub fn common_prefix(a: &[u32], b: &[u32]) -> usize {
 
 /// Generates after `seq`, whose next token the decoder has chosen, handing
 /// each batch of new tokens to `emit`, and returns how many it generated.
+/// A job that follows known tokens drafts them, as many a pass as the
+/// decoder drafts at most, and nothing else.
 pub fn decode<M: Target, P: Policy<M>, D: Drafter<M>>(
     model: &M,
     decoder: &mut Decoder<D>,
@@ -152,6 +163,7 @@ pub fn decode<M: Target, P: Policy<M>, D: Drafter<M>>(
     let is_stop = |t: u32| job.stop_tokens.contains(&t);
     // Tokens are final once chosen, so each goes out before it runs, and
     // the last one never runs.
+    let start = seq.tokens.len();
     let mut new: Vec<u32> = decoder.pending().into_iter().collect();
     let mut generated = 0;
     while generated < job.max_tokens {
@@ -160,14 +172,31 @@ pub fn decode<M: Target, P: Policy<M>, D: Drafter<M>>(
             break;
         }
         let before = seq.tokens.len() + 1;
-        decoder.step(
-            model,
-            policy,
-            &mut seq.state,
-            &mut seq.tokens,
-            job.max_tokens - generated,
-            is_stop,
-        );
+        let limit = job.max_tokens - generated;
+        match (job.follow, decoder.pending()) {
+            (Some(follow), Some(next)) => {
+                let most = decoder.max_draft.min(limit - 1);
+                let draft = follow.draft(&seq.tokens[start..], next, most);
+                decoder.step_along(
+                    model,
+                    policy,
+                    &mut seq.state,
+                    &mut seq.tokens,
+                    draft,
+                    is_stop,
+                );
+            }
+            _ => {
+                decoder.step(
+                    model,
+                    policy,
+                    &mut seq.state,
+                    &mut seq.tokens,
+                    limit,
+                    is_stop,
+                );
+            }
+        }
         new.clear();
         new.extend_from_slice(&seq.tokens[before..]);
         new.extend(decoder.pending());

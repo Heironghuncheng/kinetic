@@ -22,11 +22,18 @@ mod exact;
 mod form;
 #[cfg(target_arch = "x86_64")]
 mod grouped;
+mod lend;
 mod offload;
 mod place;
+mod ring;
+#[cfg(test)]
+mod ring_tests;
 #[cfg(test)]
 mod tests;
 mod work;
+
+use std::ops::Range;
+use std::time::Instant;
 
 use kinetic_cuda::{
     expert_block, DeviceBuffer, DeviceMatrix, ExpertArena, ExpertMix, ExpertProduct, GateLogits,
@@ -39,11 +46,12 @@ use crate::blocks::{Gating, Glu, Job, Moe, Pick};
 use crate::offload::{cache, plan, stats};
 use crate::LoadError;
 
-pub(super) use offload::Offload;
+pub(super) use offload::{Next, Offload};
 pub(super) use plan::device_reserve;
 pub use plan::Plan;
 pub use plan::PoolPlan;
 pub use stats::Stats;
+use work::Span;
 pub(super) use work::{ExpertDims, ExpertWork};
 
 /// The device part of one layer's routed experts: one product scores this
@@ -166,13 +174,16 @@ impl CudaExperts {
         let (k, stream) = (&gpu.kernels, &gpu.stream);
         let moe = &off.moes[l];
         let (d, g) = (moe.router.cols, self.gates.rows());
-        let ty = form::device_type(moe.gate.ty);
-        quantize(k, ty, h, n, d, &mut work.hq, &mut work.hd, stream)?;
+        quantize_input(k, moe, h, n, work, stream)?;
         // SAFETY: the host reads the buffer only after `work.ready`, which
         // [`CudaExperts::finish`] records next.
         unsafe {
             k.to_host(&mut work.down, 0, &work.gates, 0..n * g, stream)?;
-            k.to_host(&mut work.down, n * g, h, 0..n * d, stream)
+            // no expert runs on the host while whole layers are lent
+            match off.lent.is_some() {
+                true => Ok(()),
+                false => k.to_host(&mut work.down, n * g, h, 0..n * d, stream),
+            }
         }
     }
 
@@ -199,10 +210,20 @@ impl CudaExperts {
         let (gating, weight_scale) = (moe.gating.clone(), moe.weight_scale);
         let size = group_size(&gpu.kernels, moe, n);
         let g = self.gates.rows();
+        let streams = n >= off.stream_from;
+        if !streams {
+            off.leave_ring(gpu)?;
+        }
         work.ready.record(stream)?;
+        let waiting = Instant::now();
         off.wait(&work.ready)?;
+        off.stats.wait_seconds += waiting.elapsed().as_secs_f64();
         let down = work.down.as_slice();
-        let (gates, h) = (down[..n * g].to_vec(), down[n * g..n * g + n * d].to_vec());
+        let gates = down[..n * g].to_vec();
+        let h = match off.lent.is_some() {
+            true => Vec::new(),
+            false => down[n * g..n * g + n * d].to_vec(),
+        };
 
         let picks: Vec<Pick> = gates
             .chunks_exact(g)
@@ -212,16 +233,42 @@ impl CudaExperts {
                 ..p
             })
             .collect();
-        let place = off.route(l, &picks, gpu)?;
-        let assigned = work.assign(&picks, &place, size, stream)?;
+        let place = match off.lent.is_some() {
+            true => off.route_lent(l, &picks),
+            false => off.route(l, &picks, streams, gpu)?,
+        };
+        let base = if streams { off.ring.base() } else { 0 };
+        let assigned = work.assign(&picks, &place, size, base, stream)?;
+        let most = n.min(size);
         // Cached groups come first, then transit groups.
-        let parts = [
-            (off.arena(l), 0, assigned.cached),
-            (off.transit_arena(), assigned.cached, assigned.transit),
-        ];
-        self.queue_device(l, gpu, work, off, (assigned.device, n.min(size)), &parts)?;
-        if self.predicts {
-            off.admit_predicted(l + 1, &predict(&gates, &gating, n_exp, picks_per, g));
+        let arena = off.lent_arena(l).unwrap_or_else(|| off.arena(l));
+        let cached = (arena, assigned.cached.clone());
+        if streams {
+            self.queue_device(l, gpu, work, off, most, &[cached])?;
+            for (round, span) in &assigned.rounds {
+                off.fill_round(*round, gpu)?;
+                let part = (off.transit_arena(), span.clone());
+                self.queue_device(l, gpu, work, off, most, &[part])?;
+                off.read_round(l, *round, gpu)?;
+            }
+        } else {
+            let transit = assigned.rounds.iter().map(|(_, s)| s.clone());
+            let transit = transit.reduce(|a, b| a.join(&b)).unwrap_or_default();
+            let parts = [cached, (off.transit_arena(), transit)];
+            self.queue_device(l, gpu, work, off, most, &parts)?;
+        }
+        match off.next {
+            _ if off.lent.is_some() => {}
+            Next::Layer if self.predicts => {
+                let counts = predict(&gates, &gating, n_exp, picks_per, g);
+                match streams {
+                    true => off.copy_ahead(l + 1, &counts, gpu)?,
+                    false => off.admit_predicted(l + 1, &used(&counts)),
+                }
+            }
+            // the next batch picks much as this one did
+            Next::Batch if streams => off.copy_ahead(l, &tokens_of(&picks, n_exp), gpu)?,
+            _ => {}
         }
         let outputs = off.run_jobs(l, &h, &assigned.host);
         if !assigned.host.is_empty() {
@@ -276,8 +323,7 @@ impl CudaExperts {
         let moe = &off.moes[l];
         let (d, picks_per) = (moe.router.cols, moe.n_used);
         let a = n * picks_per;
-        let ty = form::device_type(moe.gate.ty);
-        quantize(k, ty, h, n, d, &mut work.hq, &mut work.hd, stream)?;
+        quantize_input(k, moe, h, n, work, stream)?;
         let routing = Routing {
             gates: &work.gates,
             tokens: n,
@@ -303,7 +349,12 @@ impl CudaExperts {
             &mut work.rows,
             stream,
         )?;
-        self.queue_device(l, gpu, work, off, (a, n.min(size)), &[(off.arena(l), 0, a)])?;
+        // the device made at most one group per assignment
+        let all = Span {
+            groups: 0..a,
+            rows: 0..a,
+        };
+        self.queue_device(l, gpu, work, off, n.min(size), &[(off.arena(l), all)])?;
         if l == 0 {
             off.stats.tokens += n as u64;
         }
@@ -347,64 +398,96 @@ impl CudaExperts {
         unsafe { gpu.kernels.moe_combine(&mix, y, &gpu.stream) }
     }
 
-    /// Queues the device's `assignments`, in groups of at most `most`: gate
-    /// and up products, their activation quantized again, and the down
-    /// products into `work.out`, each part's groups, from its first, reading
-    /// that part's arena.
+    /// Queues the device's assignments in `parts`, consecutive spans of
+    /// groups of at most `most` each reading its arena: gate and up
+    /// products, their activation quantized again, and the down products
+    /// into `work.out`.
     fn queue_device(
         &self,
         l: usize,
         gpu: &Gpu,
         work: &mut ExpertWork,
         off: &Offload,
-        (assignments, most): (usize, usize),
-        parts: &[(ExpertArena, usize, usize)],
+        most: usize,
+        parts: &[(ExpertArena, Span)],
     ) -> kinetic_cuda::Result<()> {
-        if assignments == 0 {
+        let spans = || parts.iter().map(|(_, s)| &s.rows).filter(|r| !r.is_empty());
+        let (Some(start), Some(end)) =
+            (spans().map(|r| r.start).min(), spans().map(|r| r.end).max())
+        else {
             return Ok(());
-        }
+        };
+        let rows = start..end;
         let (k, stream) = (&gpu.kernels, &gpu.stream);
         let moe = &off.moes[l];
         let layout = off.layouts[l];
-        let product = |first_group, n_groups, gated: bool| ExpertProduct {
-            ty: form::device_type(if gated { moe.gate.ty } else { moe.down.ty }),
-            groups: &work.groups,
-            first_group,
-            n_groups,
-            assignments,
-            inputs: gated.then_some(&work.inputs),
-            first: if gated { 0 } else { layout.gate + layout.up },
-            second: gated.then_some(layout.gate),
-            rows: if gated { moe.gate.rows } else { moe.down.rows },
-            cols: if gated { moe.gate.cols } else { moe.down.cols },
-            situ: match moe.glu {
-                Glu::Silu => None,
-                Glu::Situ { beta, linear } => Some((beta, linear)),
-                Glu::Gelu => unreachable!("GELU experts are refused at upload"),
-            },
-            scales: (layout.scales > 0).then_some((
-                layout.gate + layout.up + layout.down,
-                if gated { 0 } else { 2 },
-            )),
-            most,
+        let situ = match moe.glu {
+            Glu::Silu => None,
+            Glu::Situ { beta, linear } => Some((beta, linear)),
+            Glu::Gelu => unreachable!("GELU experts are refused at upload"),
+        };
+        let product = |groups: &Range<usize>, which: Product| {
+            let (m, first, scale) = match which {
+                Product::GateUp | Product::Gate => (&moe.gate, 0, 0),
+                Product::Up => (&moe.up, layout.gate, 1),
+                Product::Down => (&moe.down, layout.gate + layout.up, 2),
+            };
+            ExpertProduct {
+                ty: form::device_type(m.ty),
+                groups: &work.groups,
+                first_group: groups.start,
+                n_groups: groups.len(),
+                assignments: rows.end,
+                inputs: (which != Product::Down).then_some(&work.inputs),
+                first,
+                second: (which == Product::GateUp).then_some(layout.gate),
+                rows: m.rows,
+                cols: m.cols,
+                situ,
+                scales: (layout.scales > 0)
+                    .then_some((layout.gate + layout.up + layout.down, scale)),
+                most,
+            }
         };
         let hq = Q8kRows {
             qs: &work.hq,
             ds: &work.hd,
         };
-        for &(arena, first, n) in parts {
-            let p = product(first, n, true);
+        let up_input = match reads_alike(moe) {
+            true => &hq,
+            false => &Q8kRows {
+                qs: &work.upq,
+                ds: &work.upd,
+            },
+        };
+        let apart = runs_apart(moe);
+        for (arena, span) in parts {
+            let (arena, groups) = (*arena, &span.groups);
             // SAFETY: every group's slot, of this layer's pool or of the
             // transit slots, holds, or is queued earlier on this stream to
-            // receive, this layer's expert in `layout`; inputs are tokens
-            // of the batch.
-            unsafe { k.moe_product(&p, arena, &off.tables, &hq, &mut work.act, stream)? };
+            // receive or to wait for, this layer's expert in `layout`;
+            // inputs are tokens of the batch.
+            unsafe {
+                if apart {
+                    let (gate, up) = (product(groups, Product::Gate), product(groups, Product::Up));
+                    k.moe_product(&gate, arena, &off.tables, &hq, &mut work.act, stream)?;
+                    k.moe_product(&up, arena, &off.tables, up_input, &mut work.up, stream)?;
+                } else {
+                    let p = product(groups, Product::GateUp);
+                    k.moe_product(&p, arena, &off.tables, &hq, &mut work.act, stream)?;
+                }
+            }
+        }
+        if apart {
+            let f = moe.gate.rows;
+            let values = rows.start * f..rows.end * f;
+            k.moe_glu(&mut work.act, &work.up, values, situ, stream)?;
         }
         quantize(
             k,
             form::device_type(moe.down.ty),
             &work.act,
-            assignments,
+            rows.clone(),
             moe.down.cols,
             &mut work.actq,
             &mut work.actd,
@@ -414,20 +497,61 @@ impl CudaExperts {
             qs: &work.actq,
             ds: &work.actd,
         };
-        for &(arena, first, n) in parts {
-            let p = product(first, n, false);
+        for (arena, span) in parts {
+            let p = product(&span.groups, Product::Down);
             // SAFETY: as above; assignment `a` reads activation row `a`.
-            unsafe { k.moe_product(&p, arena, &off.tables, &act, &mut work.out, stream)? };
+            unsafe { k.moe_product(&p, *arena, &off.tables, &act, &mut work.out, stream)? };
         }
         Ok(())
     }
+}
+
+/// The products of an expert, the gate's and up's in one where their types
+/// are alike.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Product {
+    GateUp,
+    Gate,
+    Up,
+    Down,
+}
+
+/// Whether `moe`'s experts run their gate and up products apart, their
+/// matrices being of different types on the device.
+pub(super) fn runs_apart(moe: &Moe) -> bool {
+    form::device_type(moe.gate.ty) != form::device_type(moe.up.ty)
+}
+
+/// Whether `moe`'s gate and up matrices read their input quantized alike.
+fn reads_alike(moe: &Moe) -> bool {
+    let block = |ty| expert_block(form::device_type(ty));
+    block(moe.gate.ty) == block(moe.up.ty)
+}
+
+/// Queues quantizing the `n` rows of the experts' input `h` as the gate
+/// matrices read it, and as the up matrices do when they read it otherwise.
+fn quantize_input(
+    k: &Kernels,
+    moe: &Moe,
+    h: &DeviceBuffer<f32>,
+    n: usize,
+    work: &mut ExpertWork,
+    stream: &Stream,
+) -> kinetic_cuda::Result<()> {
+    let (d, gate) = (moe.router.cols, form::device_type(moe.gate.ty));
+    quantize(k, gate, h, 0..n, d, &mut work.hq, &mut work.hd, stream)?;
+    if reads_alike(moe) {
+        return Ok(());
+    }
+    let up = form::device_type(moe.up.ty);
+    quantize(k, up, h, 0..n, d, &mut work.upq, &mut work.upd, stream)
 }
 
 /// Assignments per group for a batch of `tokens` through `moe`'s experts:
 /// wide groups, run on tensor cores, once the batch is large enough to give
 /// experts many tokens each, if the device has forms for both types.
 fn group_size(k: &Kernels, moe: &Moe, tokens: usize) -> usize {
-    let wide = [moe.gate.ty, moe.down.ty]
+    let wide = [moe.gate.ty, moe.up.ty, moe.down.ty]
         .into_iter()
         .all(|ty| k.moe_wide(form::device_type(ty)));
     match wide && tokens >= EXPERT_WIDE {
@@ -436,14 +560,14 @@ fn group_size(k: &Kernels, moe: &Moe, tokens: usize) -> usize {
     }
 }
 
-/// Queues quantizing `rows` rows of `cols` values of `x` for experts of type
-/// `ty`, in its blocks.
+/// Queues quantizing rows `rows` of `cols` values of `x` for experts of
+/// type `ty`, in its blocks.
 #[allow(clippy::too_many_arguments)]
 fn quantize(
     k: &Kernels,
     ty: TensorType,
     x: &DeviceBuffer<f32>,
-    rows: usize,
+    rows: Range<usize>,
     cols: usize,
     qs: &mut DeviceBuffer<i8>,
     ds: &mut DeviceBuffer<f32>,
@@ -451,7 +575,7 @@ fn quantize(
 ) -> kinetic_cuda::Result<()> {
     match expert_block(ty) {
         Q8K_BLOCK => k.quantize_q8k(x, rows, cols, qs, ds, stream),
-        _ => k.quantize_q8(x, rows * cols, qs, ds, stream),
+        _ => k.quantize_q8(x, rows.start * cols..rows.end * cols, qs, ds, stream),
     }
 }
 
@@ -463,22 +587,39 @@ fn run_host(moe: &Moe, h: &[f32], jobs: &[Job]) -> Vec<f32> {
     }
 }
 
-/// The distinct experts the next layer's router picks for any token, from
-/// the scores after this layer's own in each row of `gates`; a guess, so
-/// this layer's gating stands in for the next one's.
-fn predict(gates: &[f32], gating: &Gating, n_exp: usize, k: usize, g: usize) -> Vec<u32> {
-    let mut experts: Vec<u32> = gates
-        .chunks_exact(g)
-        .flat_map(|row| gating.pick(&mut row[n_exp..2 * n_exp].to_vec(), k))
-        .map(|p| p.expert)
-        .collect();
-    experts.sort_unstable();
-    experts.dedup();
-    experts
+/// How many tokens the next layer's router picks each expert for, from the
+/// scores after this layer's own in each row of `gates`; a guess, so this
+/// layer's gating stands in for the next one's.
+fn predict(gates: &[f32], gating: &Gating, n_exp: usize, k: usize, g: usize) -> Vec<usize> {
+    let mut counts = vec![0; n_exp];
+    for row in gates.chunks_exact(g) {
+        for p in gating.pick(&mut row[n_exp..2 * n_exp].to_vec(), k) {
+            counts[p.expert as usize] += 1;
+        }
+    }
+    counts
+}
+
+/// How many of `picks` go to each of `n_exp` experts.
+fn tokens_of(picks: &[Pick], n_exp: usize) -> Vec<usize> {
+    let mut counts = vec![0; n_exp];
+    for p in picks {
+        counts[p.expert as usize] += 1;
+    }
+    counts
+}
+
+/// The experts of `counts` that some token picks, in order.
+fn used(counts: &[usize]) -> Vec<u32> {
+    (0..counts.len() as u32)
+        .filter(|&e| counts[e as usize] > 0)
+        .collect()
 }
 
 fn check_types(m: &Moe) -> Result<(), LoadError> {
-    let ok = [m.gate.ty, m.down.ty].into_iter().all(form::supported) && m.gate.ty == m.up.ty;
+    let ok = [m.gate.ty, m.up.ty, m.down.ty]
+        .into_iter()
+        .all(form::supported);
     if ok {
         Ok(())
     } else {

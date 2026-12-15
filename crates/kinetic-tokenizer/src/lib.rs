@@ -4,7 +4,7 @@
 //! WordPiece (`"bert"`, as in BERT-style embedding models).
 //!
 //! Produces the same token ids as llama.cpp for the supported BPE
-//! pre-tokenizers: `qwen35`, `qwen2`, `llama-bpe`, `lfm2`, `falcon-h1`,
+//! pre-tokenizers: `qwen4`, `qwen35`, `qwen2`, `llama-bpe`, `lfm2`, `falcon-h1`,
 //! `dbrx`, `smollm`, `refact`, `exaone4`, `hunyuan-dense` and `gpt-2`.
 //! For `tekken` and `inkling2` it follows the model's own split pattern,
 //! which llama.cpp approximates for letters outside ASCII.
@@ -127,6 +127,7 @@ impl Tokenizer {
                 let pre = string(gguf, "tokenizer.ggml.pre")?;
                 let (pattern, ignore_merges, default_add_bos) = match pre {
                     "qwen35" => (pretokenize::QWEN35, false, false),
+                    "qwen4" => (pretokenize::QWEN35, true, false),
                     "qwen2" => (pretokenize::QWEN2, false, false),
                     "llama3" | "llama-v3" | "llama-bpe" | "lfm2" | "falcon-h1" => {
                         (pretokenize::LLAMA3, true, true)

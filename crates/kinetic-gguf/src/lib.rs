@@ -5,20 +5,24 @@
 //! loads a file from disk as a memory map and hands out tensor bytes
 //! only as views into that map, never as copies.
 
+mod advise;
 mod file_type;
 mod lock;
 mod reader;
+mod split;
 #[cfg(feature = "testing")]
 pub mod testing;
 mod value;
 mod writer;
 
+use std::collections::HashMap;
 use std::fmt;
 use std::fs::File;
 use std::path::Path;
 
 use memmap2::{Mmap, MmapOptions};
 
+pub use advise::will_need;
 pub use kinetic_quant::TensorType;
 use reader::Reader;
 pub use value::Value;
@@ -239,38 +243,76 @@ impl TensorSource for GgufFile {
     }
 }
 
-/// A GGUF file mapped into memory.
+/// A GGUF file mapped into memory. A model split over several files opens
+/// from its first and reads as one file.
 pub struct GgufFile {
     header: Gguf,
-    map: Mmap,
+    maps: Vec<(Mmap, usize)>,
+    /// The file holding each tensor, for split models only.
+    part: HashMap<String, usize>,
 }
 
 impl GgufFile {
     pub fn open(path: impl AsRef<Path>) -> Result<GgufFile, Error> {
-        let file = File::open(path)?;
-        // SAFETY: the map is read-only. Another process truncating the file
-        // while it is mapped is outside what any mmap-based loader can guard.
-        let map = unsafe { Mmap::map(&file)? };
-        let header = Gguf::parse(&map)?;
-        Ok(GgufFile { header, map })
+        GgufFile::load(path.as_ref(), |file| {
+            // SAFETY: the map is read-only. Another process truncating the file
+            // while it is mapped is outside what any mmap-based loader can guard.
+            let map = unsafe { Mmap::map(file)? };
+            let len = map.len();
+            Ok((map, len))
+        })
     }
 
     /// Reads the whole file into memory instead of mapping it, as
     /// llama.cpp's `--no-mmap` does; later changes to the file do not show.
     pub fn read(path: impl AsRef<Path>) -> Result<GgufFile, Error> {
-        let mut file = File::open(path)?;
-        let len = file.metadata()?.len();
-        let len = usize::try_from(len).map_err(|_| Error::NotGguf)?;
-        let mut map = MmapOptions::new().len(len.max(1)).map_anon()?;
-        std::io::Read::read_exact(&mut file, &mut map[..len])?;
-        let map = map.make_read_only()?;
-        let header = Gguf::parse(&map[..len])?;
-        Ok(GgufFile { header, map })
+        GgufFile::load(path.as_ref(), |mut file| {
+            let len = file.metadata()?.len();
+            let len = usize::try_from(len).map_err(|_| Error::NotGguf)?;
+            let mut map = MmapOptions::new().len(len.max(1)).map_anon()?;
+            std::io::Read::read_exact(&mut file, &mut map[..len])?;
+            Ok((map.make_read_only()?, len))
+        })
+    }
+
+    /// Maps `path` and, for a split model, the files after it, with `map`
+    /// returning a file's bytes and their length.
+    fn load(
+        path: &Path,
+        map: impl Fn(&File) -> Result<(Mmap, usize), Error>,
+    ) -> Result<GgufFile, Error> {
+        let first = map(&File::open(path)?)?;
+        let header = Gguf::parse(&first.0[..first.1])?;
+        let count = split::count(&header)?;
+        if count == 1 {
+            return Ok(GgufFile {
+                header,
+                maps: vec![first],
+                part: HashMap::new(),
+            });
+        }
+        let mut maps = vec![first];
+        let mut headers = vec![header];
+        for p in &split::paths(path, count)?[1..] {
+            let file =
+                File::open(p).map_err(|e| Error::Invalid(format!("{}: {e}", p.display())))?;
+            let m = map(&file)?;
+            headers.push(Gguf::parse(&m.0[..m.1])?);
+            maps.push(m);
+        }
+        let (header, parts) = split::join(headers)?;
+        let part = header
+            .tensors
+            .iter()
+            .zip(parts)
+            .map(|(t, p)| (t.name.clone(), p))
+            .collect();
+        Ok(GgufFile { header, maps, part })
     }
 
     /// Keeps the file's pages in RAM, so the system never swaps them out.
     pub fn lock(&self) -> std::io::Result<()> {
-        lock::lock(&self.map)
+        self.maps.iter().try_for_each(|(m, _)| lock::lock(m))
     }
 
     pub fn header(&self) -> &Gguf {
@@ -278,15 +320,17 @@ impl GgufFile {
     }
 
     pub fn tensor_data(&self, tensor: &TensorInfo) -> &[u8] {
-        &self.map[tensor.offset as usize..(tensor.offset + tensor.size) as usize]
+        let part = self.part.get(&tensor.name).copied().unwrap_or(0);
+        &self.maps[part].0[tensor.offset as usize..(tensor.offset + tensor.size) as usize]
     }
 
+    /// Bytes in all of the model's files.
     pub fn len(&self) -> u64 {
-        self.map.len() as u64
+        self.maps.iter().map(|(_, len)| *len as u64).sum()
     }
 
     pub fn is_empty(&self) -> bool {
-        self.map.is_empty()
+        self.len() == 0
     }
 }
 

@@ -9,22 +9,51 @@ use serde_json::{json, Map, Value};
 
 use crate::{GenArgs, Result};
 
+/// The text of a prompt and the image and WAV files that go before it.
+pub struct Prompt<'p> {
+    pub text: &'p str,
+    pub images: &'p [Vec<u8>],
+    pub audio: &'p [Vec<u8>],
+}
+
+impl Prompt<'_> {
+    /// The user message: plain text, or the parts of the images, then of the
+    /// sounds, then the text.
+    fn message(&self) -> Value {
+        if self.images.is_empty() && self.audio.is_empty() {
+            return json!({"role": "user", "content": self.text});
+        }
+        let image = json!({"type": "image_url", "image_url": {"url": ""}});
+        let sound = json!({"type": "input_audio", "input_audio": {"data": "", "format": "wav"}});
+        let mut parts = vec![image; self.images.len()];
+        parts.extend(vec![sound; self.audio.len()]);
+        parts.push(json!({"type": "text", "text": self.text}));
+        json!({"role": "user", "content": parts})
+    }
+}
+
 /// Answers `prompt`, and writes its receipt to `receipt` if given; the
 /// status line names `device`.
 pub fn answer(
     engine: &Engine,
     gen: &GenArgs,
-    prompt: &str,
+    prompt: Prompt,
     device: &str,
     receipt: Option<&Path>,
 ) -> Result<()> {
     let mut messages = system(gen);
-    messages.push(json!({"role": "user", "content": prompt}));
+    messages.push(prompt.message());
     let mut request = gen.request(engine.default_sampling());
     if receipt.is_some() {
         kinetic_server::receipt::seed(&mut request.sampling);
     }
-    let c = stream(engine, &messages, &request, Some(device))?;
+    let c = stream(
+        engine,
+        &messages,
+        (prompt.images, prompt.audio),
+        &request,
+        Some(device),
+    )?;
     if let Some(file) = receipt {
         crate::receipt::save(engine, messages.into(), &request, &c, Some(file))?;
         eprintln!("[receipt written to {}]", file.display());
@@ -39,15 +68,19 @@ fn system(gen: &GenArgs) -> Vec<Value> {
         .collect()
 }
 
-/// Streams the answer to `messages` to stdout and a status line to stderr,
-/// naming `device` if given.
+/// Streams the answer to `messages`, whose image and sound parts are
+/// `media` in order, to stdout and a status line to stderr, naming `device`
+/// if given.
 pub(crate) fn stream(
     engine: &Engine,
     messages: &[Value],
+    (images, audio): (&[Vec<u8>], &[Vec<u8>]),
     request: &Request,
     device: Option<&str>,
 ) -> Result<Completion> {
-    let prompt = engine.chat_prompt(messages, &Map::new())?;
+    let mut prompt = engine.chat_prompt(messages, &Map::new())?;
+    prompt.images = images.to_vec();
+    prompt.audio = audio.to_vec();
     let mut status = Status::new();
     let mut out = io::stdout().lock();
     let mut failed = None;

@@ -241,6 +241,7 @@ fn completion(
         let c = engine
             .complete(&prompt, &request, &mut |_, _| true)
             .map_err(invalid)?;
+        engine.finished().record("completion", &c);
         return send_json(out, &last(engine, &text, &request, false, &c, &c.content));
     }
     let evaluated = engine.tokenizer().encode(&text, true).len();
@@ -259,6 +260,7 @@ fn completion(
                 }))
         })
         .map_err(invalid)?;
+    engine.finished().record("completion", &c);
     events.send(&last(engine, &text, &request, true, &c, ""));
     Ok(())
 }
@@ -362,7 +364,7 @@ fn props(engine: &Engine) -> Value {
         "total_slots": slots,
         "model_alias": engine.name(),
         "model_path": engine.name(),
-        "modalities": {"vision": engine.sees_images(), "video": false, "audio": false},
+        "modalities": {"vision": engine.sees_images(), "video": false, "audio": engine.hears_audio()},
         "endpoint_slots": true,
         "endpoint_props": false,
         "endpoint_metrics": true,

@@ -1,12 +1,13 @@
 //! The seam between text handling and whatever runs the model.
 
+use std::sync::Arc;
 use std::time::Duration;
 
 use kinetic_grammar::{Grammar, Vocabulary};
 use kinetic_models::Input;
 use kinetic_vision::Embeddings;
 
-use crate::{Logprobs, Sampling};
+use crate::{Follow, Logprobs, Place, Sampling, Watch};
 
 /// One generation request, in tokens.
 pub struct Job<'j> {
@@ -21,10 +22,12 @@ pub struct Job<'j> {
     pub images: &'j [PromptImage],
     /// Records the log-probability of every chosen token.
     pub logprobs: Option<&'j Logprobs>,
+    /// Output known in advance, decoded along instead of drafts.
+    pub follow: Option<&'j Follow>,
 }
 
-/// An encoded image whose rows take the place of the prompt's placeholder
-/// tokens from `at` on, one token per row.
+/// An encoded image, or a sound as one row of an image, whose rows take the
+/// place of the prompt's placeholder tokens from `at` on, one token per row.
 pub struct PromptImage {
     pub at: usize,
     pub image: Embeddings,
@@ -71,6 +74,17 @@ pub trait Backend: Send {
         job: &Job,
         emit: &mut dyn FnMut(&[u32]) -> bool,
     ) -> Timings;
+
+    /// Where this backend keeps the weight called `tensor`, if it says.
+    fn place(&self, _tensor: &str) -> Option<Place> {
+        None
+    }
+
+    /// What the backend shows of its work while it runs, shared by its
+    /// slots, if it shows any.
+    fn watch(&self) -> Option<Arc<Watch>> {
+        None
+    }
 
     /// How many leading tokens of `prompt` this backend has run already and
     /// would not run again. Of several free backends, a request goes to

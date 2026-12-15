@@ -4,9 +4,12 @@ use kinetic_cpu::{matmul, pool, rms_norm};
 use kinetic_quant::{dequantize_row, Matrix};
 
 use crate::arch::inkling2::Network;
-use crate::blocks::{end_lending, lend_kv, Folding, Mixer, MixerState, Moe, Part, SwiGlu, Tree};
+use crate::blocks::{
+    end_lending, lend_kv, Folding, Mixer, MixerState, Moe, Part, Streams, SwiGlu, Tree,
+};
 use crate::convoy::{Convoy, Seat};
 use crate::head::Shortlist;
+use crate::mtp::Mtp;
 use crate::per_layer::PerLayer;
 
 /// One decoder layer: a token mixer and a feed-forward network, each with
@@ -85,31 +88,26 @@ impl Layer<'_> {
 
         h.copy_from_slice(x);
         norm(&mut h, &self.ffn_norm);
-        let mut ffn = match &self.ffn {
-            Some(f) => f.forward(&h),
-            None => vec![0.0; h.len()],
-        };
-        if let Some(moe) = &self.experts {
-            moe.forward_layer(x, &h, &mut ffn, eps);
-        }
+        let mut ffn = self.feed_forward(x, &h, eps);
         norm(&mut ffn, &self.ffn_out_norm);
         add(x, &ffn);
         if let Some(s) = self.output_scale {
             x.iter_mut().for_each(|v| *v *= s);
         }
     }
-}
 
-/// A multi-token prediction block: from the final hidden state at one
-/// position and the token after it, it predicts the token after that.
-pub(crate) struct Mtp<'a> {
-    /// Projects the normalized token embedding followed by the normalized
-    /// hidden state down to one hidden state.
-    pub eh_proj: Matrix<'a>,
-    pub embd_norm: Vec<f32>,
-    pub hidden_norm: Vec<f32>,
-    pub layer: Layer<'a>,
-    pub head_norm: Vec<f32>,
+    /// The output of the feed-forward and the experts for `h`, their
+    /// normalized input, in a layer whose input is `x`.
+    pub(crate) fn feed_forward(&self, x: &[f32], h: &[f32], eps: f32) -> Vec<f32> {
+        let mut ffn = match &self.ffn {
+            Some(f) => f.forward(h),
+            None => vec![0.0; h.len()],
+        };
+        if let Some(moe) = &self.experts {
+            moe.forward_layer(x, h, &mut ffn, eps);
+        }
+        ffn
+    }
 }
 
 /// Memory left to other programs when the experts are paged in.
@@ -130,6 +128,8 @@ pub struct Model<'a> {
     /// Whether any weight was stored folded.
     #[cfg(any(feature = "cuda", feature = "vulkan"))]
     pub(crate) folded: bool,
+    /// Empty when the model has [`Model::streams`], whose last mix is the
+    /// output norm.
     pub(crate) output_norm: Vec<f32>,
     /// Logits pass through `cap * tanh(logit / cap)`.
     pub(crate) logit_cap: Option<f32>,
@@ -139,9 +139,14 @@ pub struct Model<'a> {
     /// Runs the layers, for models whose layers do not run one after
     /// another on one residual stream.
     pub(crate) network: Option<Network<'a>>,
+    /// Runs the layers on a residual of several streams, whose last mix is
+    /// the output norm, for models built that way.
+    pub(crate) streams: Option<Streams<'a>>,
     /// Whether attention takes (time, row, column) rotary positions, which
     /// give an image fewer positions than it has tokens.
     pub(crate) grid_rope: bool,
+    /// The token image rows stand for wherever a layer reads token ids.
+    pub(crate) image_token: u32,
     /// Layer visits whose input hidden states [`Forward::hidden`] carries.
     pub(crate) taps: Vec<usize>,
     /// Built on first use by [`Model::run_top`].
@@ -153,8 +158,9 @@ pub struct Model<'a> {
 /// One sequence's run in a pass that several share.
 pub(crate) struct Lane {
     state: State,
-    /// Input embeddings, `n_embd` values per row.
+    /// Input embeddings, `n_embd` values per row, and their tokens.
     x: Vec<f32>,
+    tokens: Vec<u32>,
     /// Per-layer inputs of the rows, when the model has them.
     inputs: Vec<f32>,
     all_logits: bool,
@@ -225,27 +231,11 @@ impl State {
 
 /// The result of running a batch: logits for the requested rows and the
 /// normalized final hidden state of every token, followed in each row by
-/// the input of every layer visit [`Model::set_taps`] asked for.
+/// the input of every layer visit [`Model::set_taps`] asked for and then
+/// what only the prediction block reads ([`Model::mtp_streams_width`]).
 pub struct Forward {
     pub logits: Vec<f32>,
     pub hidden: Vec<f32>,
-}
-
-/// The cache of a model's prediction block, one entry per position fed.
-pub struct MtpState {
-    len: usize,
-    cache: MixerState,
-}
-
-impl MtpState {
-    /// Number of positions fed so far.
-    pub fn len(&self) -> usize {
-        self.len
-    }
-
-    pub fn is_empty(&self) -> bool {
-        self.len == 0
-    }
 }
 
 impl Model<'_> {
@@ -273,6 +263,23 @@ impl Model<'_> {
             "a tap past the last layer"
         );
         self.taps = visits;
+    }
+
+    /// The layer visit whose input is the output of layer `layer`, counted
+    /// over the layers with blocks of their own and not those that only add
+    /// an input to the residual. `None` for the last layer and past it, and
+    /// for models whose layers do not run once each in order.
+    pub fn visit_after(&self, layer: usize) -> Option<usize> {
+        if self.network.is_some() {
+            return None;
+        }
+        let (at, _) = self
+            .layers
+            .iter()
+            .enumerate()
+            .filter(|(_, l)| !matches!(l.mixer, Mixer::Ngram(_)))
+            .nth(layer)?;
+        Some(at + 1).filter(|&v| v < self.layers.len())
     }
 
     /// Reads the routed experts of a mixture-of-experts model into memory,
@@ -403,11 +410,12 @@ impl Model<'_> {
             .as_ref()
             .map_or_else(Vec::new, |p| p.inputs(tokens, &x, self.eps));
         if grid.is_some() || tree.is_some() || !self.taps.is_empty() {
-            return self.run_alone(state, x, &inputs, grid, tree, all_logits, top);
+            return self.run_alone(state, x, tokens, &inputs, grid, tree, all_logits, top);
         }
         let lane = Lane {
             state: std::mem::replace(state, State::placeholder()),
             x,
+            tokens: tokens.to_vec(),
             inputs,
             all_logits,
             top,
@@ -423,17 +431,27 @@ impl Model<'_> {
         if let [lane] = &mut lanes[..] {
             let (x, all, top) = (std::mem::take(&mut lane.x), lane.all_logits, lane.top);
             let inputs = std::mem::take(&mut lane.inputs);
-            let forward = self.run_alone(&mut lane.state, x, &inputs, None, None, all, top);
+            let tokens = std::mem::take(&mut lane.tokens);
+            let forward =
+                self.run_alone(&mut lane.state, x, &tokens, &inputs, None, None, all, top);
             let lane = lanes.pop().expect("one lane");
             return vec![(lane.state, forward)];
         }
-        if self.network.is_some() {
+        if self.network.is_some() || self.streams.is_some() {
             return lanes
                 .into_iter()
                 .map(|mut l| {
                     let (all, top) = (l.all_logits, l.top);
-                    let forward =
-                        self.run_alone(&mut l.state, l.x, &l.inputs, None, None, all, top);
+                    let forward = self.run_alone(
+                        &mut l.state,
+                        l.x,
+                        &l.tokens,
+                        &l.inputs,
+                        None,
+                        None,
+                        all,
+                        top,
+                    );
                     (l.state, forward)
                 })
                 .collect();
@@ -544,6 +562,7 @@ impl Model<'_> {
         &self,
         state: &mut State,
         mut x: Vec<f32>,
+        tokens: &[u32],
         inputs: &[f32],
         grid: Option<&[[usize; 3]]>,
         tree: Option<&Tree>,
@@ -553,7 +572,26 @@ impl Model<'_> {
         let d = self.n_embd;
         let pos0 = state.pos - state.rope_shift();
         let mut tapped = vec![Vec::new(); self.taps.len()];
-        if let Some(network) = &self.network {
+        let mut wide = Vec::new();
+        if let Some(streams) = &self.streams {
+            let mut take = |i: usize, input: &[f32]| tap(&self.taps, i, input, &mut tapped);
+            let taps =
+                (!self.taps.is_empty()).then_some(&mut take as &mut dyn FnMut(usize, &[f32]));
+            wide = streams.forward(
+                &self.layers,
+                &x,
+                tokens,
+                pos0,
+                grid,
+                tree,
+                &mut state.layers,
+                taps,
+            );
+            x = streams.head(&wide);
+            if self.mtp_streams_width() == 0 {
+                wide.clear();
+            }
+        } else if let Some(network) = &self.network {
             assert!(grid.is_none(), "this model takes no images");
             x = network.forward(
                 &self.layers,
@@ -580,7 +618,9 @@ impl Model<'_> {
         }
         state.pos += x.len() / d;
 
-        self.norm_rows(&mut x, &self.output_norm);
+        if self.streams.is_none() {
+            self.norm_rows(&mut x, &self.output_norm);
+        }
         let rows = if all_logits {
             &x[..]
         } else {
@@ -590,13 +630,19 @@ impl Model<'_> {
             Some(top) => self.head_top(rows, top),
             None => self.head(rows),
         };
-        if !tapped.is_empty() {
+        if !tapped.is_empty() || !wide.is_empty() {
+            let w = wide.len() / (x.len() / d);
             x = x
                 .chunks_exact(d)
                 .enumerate()
                 .flat_map(|(r, row)| {
                     let taps = tapped.iter().map(move |t| &t[r * d..][..d]);
-                    std::iter::once(row).chain(taps).flatten().copied()
+                    let streams = &wide[r * w..][..w];
+                    std::iter::once(row)
+                        .chain(taps)
+                        .chain([streams])
+                        .flatten()
+                        .copied()
                 })
                 .collect();
         }
@@ -713,79 +759,8 @@ impl Model<'_> {
         let _ = self.shortlist.set(None);
     }
 
-    /// Whether the model has a prediction block.
-    pub fn has_mtp(&self) -> bool {
-        self.mtp.is_some()
-    }
-
-    pub fn new_mtp_state(&self) -> Option<MtpState> {
-        let mtp = self.mtp.as_ref()?;
-        Some(MtpState {
-            len: 0,
-            cache: mtp.layer.mixer.new_state(),
-        })
-    }
-
-    /// Feeds the prediction block one entry per row: the normalized hidden
-    /// state at a position and the token that followed it. Returns the
-    /// block's output after the last row, normalized for the output head;
-    /// pass it to [`Model::draft_logits`] for a prediction or back in here to
-    /// chain the block.
-    ///
-    /// Panics if the model has no prediction block.
-    pub fn mtp_forward(&self, state: &mut MtpState, hidden: &[f32], tokens: &[u32]) -> Vec<f32> {
-        let mtp = self.mtp.as_ref().expect("model has no prediction block");
-        let d = self.n_embd;
-        assert_eq!(hidden.len(), tokens.len() * d);
-        let mut e = self.embed(tokens);
-        self.norm_rows(&mut e, &mtp.embd_norm);
-        let mut h = hidden.to_vec();
-        self.norm_rows(&mut h, &mtp.hidden_norm);
-        let joined: Vec<f32> = e
-            .chunks_exact(d)
-            .zip(h.chunks_exact(d))
-            .flat_map(|(e, h)| e.iter().chain(h))
-            .copied()
-            .collect();
-        let mut x = vec![0.0; tokens.len() * d];
-        matmul(&mtp.eh_proj, &joined, &mut x);
-
-        mtp.layer
-            .forward(&mut x, self.eps, state.len, None, None, &mut state.cache);
-        state.len += tokens.len();
-
-        let mut last = x.split_off((tokens.len() - 1) * d);
-        rms_norm(&mut last, &mtp.head_norm, self.eps);
-        last
-    }
-
-    /// Output-head logits for only the first `vocab` tokens. Byte-pair
-    /// vocabularies put their most frequent merges first, so this is a
-    /// cheap, approximate head for drafts, which never need to be exact.
-    pub fn draft_logits(&self, hidden: &[f32], vocab: usize) -> Vec<f32> {
-        let head = self.output.top_rows(vocab);
-        let hidden = self.head_input(hidden);
-        let mut logits = vec![0.0; hidden.len() / self.n_embd * head.rows];
-        matmul(&head, &hidden, &mut logits);
-        logits
-    }
-
-    pub fn mtp_checkpoint(&self, state: &mut MtpState) {
-        state.cache.checkpoint();
-    }
-
-    /// Drops every entry fed since the last [`Model::mtp_checkpoint`] after
-    /// the first `keep`.
-    pub fn mtp_rollback(&self, state: &mut MtpState, fed: usize, keep: usize) {
-        let mtp = self.mtp.as_ref().expect("model has no prediction block");
-        mtp.layer
-            .mixer
-            .rollback(&mut state.cache, &Vec::from_iter(0..keep));
-        state.len -= fed - keep;
-    }
-
     /// The embeddings of `tokens` as the first layer reads them.
-    pub(crate) fn first_layer_input(&self, tokens: &[u32]) -> Vec<f32> {
+    pub fn first_layer_input(&self, tokens: &[u32]) -> Vec<f32> {
         let mut x = self.embed(tokens);
         if let Some(network) = &self.network {
             network.norm_embeddings(&mut x);
@@ -827,7 +802,7 @@ impl Model<'_> {
     }
 
     /// What the output head multiplies, given normalized hidden states.
-    fn head_input<'h>(&self, rows: &'h [f32]) -> std::borrow::Cow<'h, [f32]> {
+    pub(crate) fn head_input<'h>(&self, rows: &'h [f32]) -> std::borrow::Cow<'h, [f32]> {
         match &self.head_folding {
             Some(f) => f.rotate(rows, self.n_embd).into(),
             None => rows.into(),
@@ -871,7 +846,7 @@ impl Model<'_> {
         }
     }
 
-    fn norm_rows(&self, x: &mut [f32], w: &[f32]) {
+    pub(crate) fn norm_rows(&self, x: &mut [f32], w: &[f32]) {
         pool::for_each_chunk(x, self.n_embd, |_, row| rms_norm(row, w, self.eps));
     }
 }

@@ -13,6 +13,7 @@ use kinetic_cuda::KvType;
 use super::layer::CudaLayer;
 use super::scratch::Work;
 use super::tensor::Part;
+use super::tiers::KvTiers;
 use super::{cuda_error, CudaModel, Gpu};
 use crate::blocks::MixerState;
 use crate::model::Layer;
@@ -54,6 +55,24 @@ pub struct Placement {
     /// With `tensor`, runs prompt passes one at a time instead of two at
     /// once; the results are the same, only slower.
     pub one_pass: bool,
+    /// Device bytes the cache of routed experts leaves free on the first
+    /// device for a drafter loaded beside the model.
+    pub drafter_bytes: usize,
+    /// Keeps the keys and values of attention that selects blocks of
+    /// positions in host memory and a file, with a device cache of the
+    /// blocks in use: `Some(true)` always, `Some(false)` never, `None` when
+    /// they would take more than a quarter of the device memory. Attention
+    /// reads the same values either way.
+    pub kv_offload: Option<bool>,
+    /// The directory of their file; the system's temporary directory by
+    /// default.
+    pub kv_dir: Option<std::path::PathBuf>,
+    /// Rounds the keys and values that XLC-1 keeps off the device, which
+    /// changes outputs; `None` keeps them exact.
+    pub kv_rounding: Option<crate::kv_blocks::KvRounding>,
+    /// The sizes and the directory of those tiers, in place of ones made
+    /// from the device and host memory.
+    pub kv_tiers: Option<KvTiers>,
 }
 
 /// What [`upload_layers`] fits a run of layers beside.

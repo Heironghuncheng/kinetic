@@ -6,11 +6,74 @@ the rules in [Versioning](https://veloresearch.github.io/kinetic/versioning.html
 
 ## [Unreleased]
 
+## [0.1.1 (15.12.2026)] - 2026-12-15
+
+### Speed
+
+- RAD-1 drafts with DFlash2 block drafters, such as RadixArk's
+  `Qwen4-35B-A3B-Dflash2` for Qwen4-35B-A3B (method and reference
+  implementation from the DFlash2 report, SGLang and SpecForge), on the CPU
+  and beside the model on a CUDA GPU. Every draft is still verified, so the
+  output is the same as without it. A drafter beside the model is found by
+  itself, or named with `--model-draft` (`-md`).
+  `scripts/dflash2_to_gguf.py` converts the published checkpoint to GGUF;
+  its Q8_0 copy from `kinetic quantize` is half the size and drafts the
+  same on a GPU. Drafting pays where the drafter's long guesses come true,
+  as in edits; elsewhere RAD-1's cost rule leaves it out on GPUs where a
+  wide pass still costs several plain ones.
+- XLC-1, exact long context: models whose attention picks blocks of
+  positions, such as Qwen4, keep their keys and values in RAM and, past a
+  budget, in a file, with the index keys of every block and a cache of the
+  blocks attention picks on the GPU. Picked blocks that are not there are
+  copied in before attention runs, so the answers are exactly those of a
+  run with every key and value on the GPU. It turns on by itself when the
+  keys and values would take more than a quarter of the GPU's memory;
+  `--off xlc-1` keeps them on the GPU and `--kv-dir` places the file.
+- `--kv-store kvarn2-ternary|kvarn2|q8-ternary|ternary` (experimental)
+  keeps them rounded in RAM and on disk after KVarN's Hadamard rotation and
+  balancing, for contexts that do not fit otherwise. It changes the
+  answers, is off by default, and receipts record it. `kvarn2-ternary`,
+  keys in two bits and values ternary, takes a seventh of the bytes and
+  answered five of five questions on a 36K-token text; ternary keys did
+  not, see
+  [How it is fast](https://veloresearch.github.io/kinetic/how-it-is-fast.html#xlc-1).
+- Sparse attention on CUDA takes rotary scaling (`--rope-scaling yarn`),
+  for contexts past the trained length.
+
 ### Models
 
 - Microsoft Phi-3 Mini 4K Instruct (`phi3`) on the CPU, tested with
   Microsoft's Q4_K_M GGUF. The 128K variant is not supported.
 - Microsoft Phi-3 Mini 4K Instruct (`phi3`) on CUDA and Vulkan.
+- Qwen4 (`qwen4exp`) takes images through its `qwen3vl_merger` projector,
+  on the CPU and on CUDA, also with experts kept in host memory; a projector
+  named `mmproj-<model>.gguf` next to the model is found on its own.
+- Images for LFM3-VL, LFM3-Omni and d1 through their `lfm3vl` vision
+  projector, sized and resized as llama.cpp does it; the encoder runs on the
+  CPU, the language model wherever it runs.
+- Sound for LFM3-Omni, LFM3-Audio and d1-Omni through their `lfm3a` audio
+  tower: WAV files of any sample format and rate, the log-mel front end and
+  the causal encoder as llama.cpp computes them, on the CPU.
+
+### Added
+
+- `kinetic run --image FILE` puts images before the prompt, with
+  `--mmproj` for the projector.
+- Audio input: `kinetic run --audio FILE`, `/audio PATH` in chat and
+  OpenAI `input_audio` parts in the server, with the new `kinetic-audio`
+  crate.
+- `kinetic verify-receipt` checks a receipt in one pass: the recorded
+  output goes in as drafts, as many tokens a pass as RAD-1 verifies, and
+  the receipt's sampler is replayed over each row, which gives the rerun's
+  verdict in about a third of the time on 500-token answers on the CPU. `--rerun` keeps the token-by-token rerun.
+- Receipts from another device class are checked by margin: every recorded
+  token must be chosen here, or be chosen were each logit off by at most a
+  tolerance (`--tolerance`, 0.5 nat by default), and tokens within it are
+  reported as near ties. `--any-device` asks for this on the receipt's own
+  class. It is evidence, not proof; see
+  [Receipts](https://veloresearch.github.io/kinetic/receipts.html#across-devices).
+- `POST /v1/receipts/verify` checks a receipt against the model the server
+  holds.
 
 ### Devices
 
@@ -28,6 +91,25 @@ the rules in [Versioning](https://veloresearch.github.io/kinetic/versioning.html
   the eighth in RAM keeps 1 GiB, and a disk whose free space is unknown
   2 GiB. `--cache-memory` and `--cache-disk` set them
   ([#55](https://github.com/Veloresearch/kinetic/pull/55), @brianporeilly).
+
+### Server
+
+- A console at `/console/` in `kinetic serve`: the model's layers and where
+  their weights live, prompt and output speed, the last requests and a chat,
+  with its data at `/console/model`, `/console/stats` and
+  `/console/requests`.
+- The console on CUDA and Vulkan: where each layer's weights live, and on
+  CUDA which experts the cache holds now, the share of picks it had, the
+  experts the latest token picked and where a token's time goes.
+- `kinetic serve --open` opens the console in the default browser once the
+  server is listening, and only at a desktop: not over SSH, on Linux without
+  a display, or with output redirected.
+
+### Command line
+
+- A Console tile first on the home screen: it serves the model picked and
+  opens the console in the browser. The API tile shows the console's address
+  too, and `o` opens it while a model is served.
 
 ### Fixed
 

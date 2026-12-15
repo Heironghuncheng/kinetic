@@ -86,7 +86,7 @@ pub struct AttentionShape {
 }
 
 impl AttentionShape {
-    fn kv_dim(&self) -> usize {
+    pub fn kv_dim(&self) -> usize {
         self.n_head_kv * self.head_dim
     }
 
@@ -122,7 +122,13 @@ impl AttentionShape {
     /// Scratch values [`Kernels::attention`] needs for `tokens` tokens over a
     /// cache of `slots` entries.
     pub fn scratch_len(&self, tokens: usize, slots: usize) -> usize {
-        tokens * self.n_head * self.max_chunks(slots) * (self.head_dim + 2)
+        self.scratch_len_chunks(tokens, self.max_chunks(slots))
+    }
+
+    /// [`AttentionShape::scratch_len`] for tokens that attend over at most
+    /// `chunks` chunks each.
+    pub fn scratch_len_chunks(&self, tokens: usize, chunks: usize) -> usize {
+        tokens * self.n_head * chunks * (self.head_dim + 2)
     }
 
     fn check(&self) -> Result<()> {
@@ -175,6 +181,48 @@ pub struct AttentionIo<'a> {
     /// [`AttentionShape::scratch_len`] values for `min(batch.len(), MAX_BATCH)` tokens.
     pub scratch: &'a mut DeviceBuffer<f32>,
     pub out: &'a mut GemvInput,
+    /// The blocks of positions each token attends to; `None` for all.
+    pub keep: Option<KeepMask<'a>>,
+    /// Where the cache holds each block of `keep`, when it holds them a
+    /// block at a time; needs `keep`.
+    pub paged: Option<Paged<'a>>,
+}
+
+/// A cache read through a table: block `b` of `keep.ratio` positions sits
+/// in cache block `table[b]`. A token reads only the blocks it keeps, so
+/// the others need not be there. Each token attends over only the chunks
+/// holding a position it keeps, listed in `chunks`, at most `max_chunks`.
+pub struct Paged<'a> {
+    pub table: &'a DeviceBuffer<u32>,
+    /// `max_chunks + 1` values per token.
+    pub chunks: &'a mut DeviceBuffer<u32>,
+    pub max_chunks: usize,
+    /// The tokens of the batch that attend in this call, so that the
+    /// blocks they keep can be brought in a few queries at a time. The call
+    /// whose queries start at 0 stores the whole batch's keys and values;
+    /// each query gets the bits it gets when the whole batch attends at
+    /// once, as a query's sums never mix with another's and the blocks it
+    /// does not keep weigh exactly zero.
+    pub queries: Range<usize>,
+}
+
+/// The queries of a [`Paged`] call that fill the large-batch kernels' tiles.
+pub const PAGED_QUERIES: usize = FLASH_QUERIES as usize;
+
+/// Most chunks a token keeping `top` blocks of `ratio` positions attends
+/// over, one more for its own incomplete block, or every chunk while it
+/// keeps all of them; the chunks hold whole blocks.
+pub fn kept_chunks(top: usize, ratio: usize) -> usize {
+    (top + 1).max(((top + 1) * ratio).div_ceil(CHUNK) + 1)
+}
+
+/// Per token, one bit for each block of `ratio` positions, `words` words
+/// per token, set for the blocks it attends to.
+#[derive(Clone, Copy)]
+pub struct KeepMask<'a> {
+    pub blocks: &'a DeviceBuffer<u32>,
+    pub ratio: usize,
+    pub words: usize,
 }
 
 /// How a [`KvCache`] stores keys or values.
@@ -222,6 +270,16 @@ impl Store {
         match self {
             Store::F16(v) => 2 * v.len(),
             Store::Q8_0 { quants, scales } => quants.len() + 2 * scales.len(),
+        }
+    }
+
+    fn zero(&mut self) -> Result<()> {
+        match self {
+            Store::F16(v) => v.zero(),
+            Store::Q8_0 { quants, scales } => {
+                quants.zero()?;
+                scales.zero()
+            }
         }
     }
 
@@ -339,6 +397,12 @@ impl KvCache {
         Ok((k, v))
     }
 
+    /// Sets every key and value to zero.
+    pub(crate) fn zero(&mut self) -> Result<()> {
+        self.k.zero()?;
+        self.v.zero()
+    }
+
     /// Writes keys and values from [`KvCache::save`] at slot `at` on.
     pub fn load(&mut self, at: usize, k: &[f32], v: &[f32]) -> Result<()> {
         self.k.load(at * self.kv_dim, k)?;
@@ -397,6 +461,11 @@ struct AttnArgs {
     v_scale: u64,
     grid: u64,
     v_norm: u32,
+    keep: u64,
+    keep_ratio: u32,
+    keep_words: u32,
+    blocks: u64,
+    chunks: u64,
 }
 
 fn ptr(buf: Option<&DeviceBuffer<f32>>) -> u64 {
@@ -469,11 +538,23 @@ impl Kernels {
         let n = batch.len();
         let (hd, kv_dim) = (s.head_dim, s.kv_dim());
         let width = s.n_head * hd;
-        if s.window.is_none() && batch.pos() + n > cache.slots {
+        let positions = match (&io.paged, io.keep) {
+            (None, _) => cache.slots,
+            (Some(p), Some(keep)) if keep.ratio > 0 && CHUNK.is_multiple_of(keep.ratio) => {
+                p.chunks
+                    .check_holds(n * (p.max_chunks + 1), "attention chunks")?;
+                p.table.len() * keep.ratio
+            }
+            (Some(_), _) => {
+                return Err(Error::Shape(
+                    "a paged cache needs a mask of blocks that chunks hold whole".into(),
+                ))
+            }
+        };
+        if s.window.is_none() && batch.pos() + n > positions {
             return Err(Error::Shape(format!(
-                "positions up to {} in a cache of {}",
+                "positions up to {} in a cache of {positions}",
                 batch.pos() + n,
-                cache.slots
             )));
         }
         let spans = |w: Option<&DeviceBuffer<f32>>, heads| match w {
@@ -504,6 +585,16 @@ impl Kernels {
             )));
         }
         io.q.check_holds(n * s.q_len(), "attention queries")?;
+        if let Some(keep) = io.keep {
+            let blocks = (batch.pos() + n).div_ceil(keep.ratio.max(1));
+            if keep.ratio == 0 || s.window.is_some() || keep.words * 32 < blocks {
+                return Err(Error::Shape(format!(
+                    "a mask of {} words per token over blocks of {}",
+                    keep.words, keep.ratio
+                )));
+            }
+            keep.blocks.check_holds(n * keep.words, "attention mask")?;
+        }
         if params.store {
             io.k.check_holds(n * kv_dim, "attention keys")?;
             io.v.check_holds(n * kv_dim, "attention values")?;
@@ -524,15 +615,22 @@ impl Kernels {
             .then_some(self.attn_tile.as_ref())
             .flatten();
         let stored_heads = if params.store { s.n_head_kv as u32 } else { 0 };
+        let max_chunks = match &io.paged {
+            Some(p) => p.max_chunks,
+            None => s.max_chunks(cache.slots),
+        };
         if !flash && tile.is_none() {
             io.scratch.check_holds(
-                s.scratch_len(n.min(MAX_BATCH), cache.slots),
+                n.min(MAX_BATCH) * s.n_head * max_chunks * (hd + 2),
                 "attention scratch",
             )?;
         }
         io.out.check_rows(n)?;
+        let part = io.paged.as_ref().map_or(0..n, |p| p.queries.clone());
+        if part.is_empty() || part.end > n {
+            return Err(Error::Shape(format!("queries {part:?} of {n}")));
+        }
 
-        let max_chunks = s.max_chunks(cache.slots);
         let ((k_cache, k_scale), (v_cache, v_scale)) = (cache.k.ptrs(), cache.v.ptrs());
         let mut args = AttnArgs {
             batch: batch.device_ptr(),
@@ -557,7 +655,7 @@ impl Kernels {
             eps: s.eps,
             scale: s.scale,
             window: s.window.unwrap_or(0) as u32,
-            slots: cache.slots as u32,
+            slots: positions as u32,
             max_chunks: max_chunks as u32,
             interleaved_gate: s.interleaved_gate.into(),
             rope_adjacent: s.rope_adjacent.into(),
@@ -572,6 +670,11 @@ impl Kernels {
             v_scale,
             grid: batch.grid_ptr(),
             v_norm: s.v_norm.into(),
+            keep: io.keep.map_or(0, |k| k.blocks.device_ptr()),
+            keep_ratio: io.keep.map_or(1, |k| k.ratio as u32),
+            keep_words: io.keep.map_or(0, |k| k.words as u32),
+            blocks: io.paged.as_ref().map_or(0, |p| p.table.device_ptr()),
+            chunks: io.paged.as_ref().map_or(0, |p| p.chunks.device_ptr()),
         };
         let (n, heads) = (n as u32, s.n_head as u32);
         let grid = |grid: [u32; 3], threads: u32| LaunchConfig {
@@ -584,8 +687,38 @@ impl Kernels {
         // shape touch; cache slots stay below `slots` (full caches were
         // checked above, rings wrap and hold the window and the batch), and
         // chunk partials stay below `max_chunks` per token and head.
+        let (q, gate, out, grid_at, keep, live) = (
+            args.q,
+            args.head_gate,
+            args.out,
+            args.grid,
+            args.keep,
+            args.chunks,
+        );
+        // the launch from batch token `first` on
+        let from = |args: &mut AttnArgs, first: usize| {
+            args.batch = if first == 0 {
+                batch.device_ptr()
+            } else {
+                batch.step_ptr(first)
+            };
+            args.q = q + 4 * (first * s.q_len()) as u64;
+            if gate != 0 {
+                args.head_gate = gate + 4 * (first * s.n_head) as u64;
+            }
+            args.out = out.skip_inputs(first, width);
+            if grid_at != 0 {
+                args.grid = grid_at + 12 * first as u64;
+            }
+            if keep != 0 {
+                args.keep = keep + 4 * (first * args.keep_words as usize) as u64;
+            }
+            if live != 0 {
+                args.chunks = live + 4 * (first * (max_chunks + 1)) as u64;
+            }
+        };
         unsafe {
-            if args.q_norm_rows != 0 || args.k_norm_rows != 0 {
+            if part.start == 0 && (args.q_norm_rows != 0 || args.k_norm_rows != 0) {
                 launch_struct(
                     &self.attn_norm_rows,
                     grid([n, 2, 1], NORM_ROWS_THREADS),
@@ -593,12 +726,17 @@ impl Kernels {
                     &args,
                 )?;
             }
-            launch_struct(
-                &self.attn_prepare,
-                grid([n, heads + stored_heads, 1], hd as u32),
-                stream,
-                &args,
-            )?;
+            if part.start == 0 {
+                launch_struct(
+                    &self.attn_prepare,
+                    grid([n, heads + stored_heads, 1], hd as u32),
+                    stream,
+                    &args,
+                )?;
+            }
+            let whole = n;
+            let n = part.len() as u32;
+            from(&mut args, part.start);
             if flash {
                 let config = LaunchConfig {
                     grid: [
@@ -613,7 +751,10 @@ impl Kernels {
                     Error::Shape(format!("{n} tokens in one pass need the flash kernel"))
                 })?;
                 flash.launch(config, stream, &mut [arg(&args), arg(&n)])?;
-                return io.out.quantize(self, n as usize, stream);
+                return match part.end == whole as usize {
+                    true => io.out.quantize(self, whole as usize, stream),
+                    false => Ok(()),
+                };
             }
             if let Some(tile) = tile {
                 let values = if hd == 512 { 256 } else { hd };
@@ -623,7 +764,10 @@ impl Kernels {
                     shared_bytes: 0,
                 };
                 tile.launch(config, stream, &mut [arg(&args), arg(&n)])?;
-                return io.out.quantize(self, n as usize, stream);
+                return match part.end == whole as usize {
+                    true => io.out.quantize(self, whole as usize, stream),
+                    false => Ok(()),
+                };
             }
             // perf: two query heads of a KV group per block measured best,
             // ~15% over one at 32k positions on an RTX 3060 Laptop
@@ -631,7 +775,6 @@ impl Kernels {
             let chunks = (max_chunks as u32).div_ceil(CHUNK_WARPS).min(CHUNK_BLOCKS);
             // Every key and value is stored; each step of queries attends as
             // a batch of its own would, sharing the scratch.
-            let (q, gate, out, grid_at) = (args.q, args.head_gate, args.out, args.grid);
             let (chunk, combine, combine_cols) = if hd == 96 {
                 (
                     &self.attn_chunk_96,
@@ -641,19 +784,12 @@ impl Kernels {
             } else {
                 (&self.attn_chunk, &self.attn_combine, hd / COMBINE_THREADS)
             };
-            for first in (0..n as usize).step_by(MAX_BATCH) {
-                let m = (n as usize - first).min(MAX_BATCH) as u32;
-                if first > 0 {
-                    args.batch = batch.step_ptr(first);
-                    args.q = q + 4 * (first * s.q_len()) as u64;
-                    if gate != 0 {
-                        args.head_gate = gate + 4 * (first * s.n_head) as u64;
-                    }
-                    args.out = out.skip_inputs(first, width);
-                    if grid_at != 0 {
-                        args.grid = grid_at + 12 * first as u64;
-                    }
-                }
+            if args.chunks != 0 {
+                launch_struct(&self.attn_live_chunks, grid([n, 1, 1], 32), stream, &args)?;
+            }
+            for first in part.clone().step_by(MAX_BATCH) {
+                let m = (part.end - first).min(MAX_BATCH) as u32;
+                from(&mut args, first);
                 launch_struct(
                     &chunk[usize::from(pair)],
                     grid(

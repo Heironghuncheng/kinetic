@@ -23,7 +23,7 @@ use crate::render::Markdown;
 use crate::{sampling_command, GenArgs, Result};
 
 // name, what it takes, what it does; /help and the hints both read this
-const COMMANDS: [(&str, &str, &str); 17] = [
+const COMMANDS: [(&str, &str, &str); 18] = [
     ("/clear", "", "start a new conversation"),
     ("/model", "", "switch to another model"),
     (
@@ -49,6 +49,7 @@ const COMMANDS: [(&str, &str, &str); 17] = [
         " PATH",
         "attach an image; no PATH takes the clipboard",
     ),
+    ("/audio", " PATH", "attach a WAV file"),
     ("/raw", "", "show answers as plain Markdown, for copying"),
     ("/help", "", "list the commands"),
     ("/exit", "", "quit, as Ctrl+D does"),
@@ -174,7 +175,9 @@ fn conversation(
     editor.set_helper(Some(Line { style, typing }));
     let mut pending: Vec<Attachment> = Vec::new();
     let sees = engine.sees_images();
+    let hears = engine.hears_audio();
     let mut images: Vec<Vec<u8>> = Vec::new();
+    let mut audio: Vec<Vec<u8>> = Vec::new();
     let mut request = gen.request(engine.default_sampling());
     let mut system = gen.system.clone();
     let mut think = gen.reasoning != "off";
@@ -188,16 +191,18 @@ fn conversation(
         engine.name(),
         device,
         engine.context_length(),
-        sees,
+        (sees, hears),
         think,
     );
 
     loop {
         typing.turn(&messages, &options(think));
-        let prompt = match pending.len() {
-            0 => PROMPT.to_owned(),
-            1 => format!("[1 image] {PROMPT}"),
-            n => format!("[{n} images] {PROMPT}"),
+        let prompt = match (pending.len(), pending.iter().any(|a| a.sound)) {
+            (0, _) => PROMPT.to_owned(),
+            (1, false) => format!("[1 image] {PROMPT}"),
+            (n, false) => format!("[{n} images] {PROMPT}"),
+            (1, true) => format!("[1 file] {PROMPT}"),
+            (n, true) => format!("[{n} files] {PROMPT}"),
         };
         let Some(mut text) = read(&mut editor, &style, typing, &prompt)? else {
             break;
@@ -241,6 +246,15 @@ fn conversation(
                     }
                 }
             }
+            line if line.starts_with("/audio ") => {
+                let path = line["/audio".len()..].trim().trim_matches(['"', '\'']);
+                match hears {
+                    false => {
+                        "This model takes no sound; give it a projector with --mmproj.".to_owned()
+                    }
+                    true => attach_to(&mut pending, Some(Attachment::open_sound(Path::new(path)))),
+                }
+            }
             "/exit" | "/quit" => return Ok(None),
             "/model" => match crate::tui::pick_model("Switch to which model?")? {
                 Some(path) => return Ok(Some(path)),
@@ -262,6 +276,7 @@ fn conversation(
             "/clear" => {
                 messages = opening(system.as_deref());
                 images.clear();
+                audio.clear();
                 pending.clear();
                 "New conversation.".to_owned()
             }
@@ -311,19 +326,34 @@ fn conversation(
                     false => {
                         let mut parts: Vec<Value> = attached
                             .iter()
-                            .map(|_| json!({"type": "image_url", "image_url": {"url": ""}}))
+                            .map(|a| match a.sound {
+                                true => json!({"type": "input_audio", "input_audio": {"data": "", "format": "wav"}}),
+                                false => json!({"type": "image_url", "image_url": {"url": ""}}),
+                            })
                             .collect();
                         parts.push(json!({"type": "text", "text": text}));
                         parts.into()
                     }
                 };
-                images.extend(attached.into_iter().map(|a| a.bytes));
+                for a in attached {
+                    match a.sound {
+                        true => audio.push(a.bytes),
+                        false => images.push(a.bytes),
+                    }
+                }
                 messages.push(json!({"role": "user", "content": content}));
                 stop.store(false, Ordering::Relaxed);
                 let mut request = request.clone();
                 kinetic_server::receipt::seed(&mut request.sampling);
                 let c = answer(
-                    engine, &messages, &images, &request, think, &style, raw, stop,
+                    engine,
+                    &messages,
+                    (&images, &audio),
+                    &request,
+                    think,
+                    &style,
+                    raw,
+                    stop,
                 )?;
                 pace.add(&c);
                 println!(
@@ -341,7 +371,7 @@ fn conversation(
     Ok(None)
 }
 
-/// Adds `found`, if any, to the images waiting for the next message and
+/// Adds `found`, if any, to the files waiting for the next message and
 /// says what happened.
 fn attach_to(
     pending: &mut Vec<Attachment>,
@@ -349,7 +379,8 @@ fn attach_to(
 ) -> String {
     match found {
         Some(Ok(a)) => {
-            let note = format!("image: {}", a.describe());
+            let kind = if a.sound { "sound" } else { "image" };
+            let note = format!("{kind}: {}", a.describe());
             pending.push(a);
             note
         }
@@ -359,7 +390,14 @@ fn attach_to(
 }
 
 /// The mark beside the name, then the model and where it runs.
-fn header(style: &Style, name: &str, device: &str, context: usize, images: bool, think: bool) {
+fn header(
+    style: &Style,
+    name: &str,
+    device: &str,
+    context: usize,
+    (images, sound): (bool, bool),
+    think: bool,
+) {
     let device = device.strip_prefix("the ").unwrap_or(device);
     println!();
     if style.color {
@@ -393,6 +431,14 @@ fn header(style: &Style, name: &str, device: &str, context: usize, images: bool,
             style.dim("; "),
             style.accent("/image"),
             style.dim(" alone takes the clipboard."),
+        );
+    }
+    if sound {
+        println!(
+            "  {}{}{}",
+            style.dim("Hears sound: "),
+            style.accent("/audio PATH"),
+            style.dim(" attaches a WAV file."),
         );
     }
     println!(
@@ -498,13 +544,14 @@ fn read(
     }
 }
 
-/// Streams the answer to `messages`, whose image parts are `images` in
-/// order, reasoning dimmed, then one line of numbers. `stop` ends it early.
+/// Streams the answer to `messages`, whose image and sound parts are
+/// `media` in order, reasoning dimmed, then one line of numbers. `stop`
+/// ends it early.
 #[allow(clippy::too_many_arguments)]
 fn answer(
     engine: &Engine,
     messages: &[Value],
-    images: &[Vec<u8>],
+    (images, audio): (&[Vec<u8>], &[Vec<u8>]),
     request: &Request,
     think: bool,
     style: &Style,
@@ -513,6 +560,7 @@ fn answer(
 ) -> Result<Completion> {
     let mut prompt = engine.chat_prompt(messages, &options(think))?;
     prompt.images = images.to_vec();
+    prompt.audio = audio.to_vec();
     let mut out = io::stdout().lock();
     writeln!(out)?;
     let mut shown = Shown {
@@ -911,7 +959,7 @@ fn plain(engine: &Engine, gen: &GenArgs) -> Result<()> {
             "/clear" => messages = opening(gen.system.as_deref()),
             text => {
                 messages.push(json!({"role": "user", "content": text}));
-                let c = stream(engine, &messages, &request, None)?;
+                let c = stream(engine, &messages, (&[], &[]), &request, None)?;
                 messages.push(json!({"role": "assistant", "content": c.content}));
             }
         }

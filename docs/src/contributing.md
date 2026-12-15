@@ -29,6 +29,7 @@ are a good place to start.
 | `kinetic-tokenizer` | BPE, SentencePiece and WordPiece tokenizers read from GGUF metadata |
 | `kinetic-grammar` | GBNF and JSON Schema to a token mask |
 | `kinetic-vision` | image encoders (`mmproj` files) |
+| `kinetic-audio` | WAV decoding, log-mel front ends and audio encoders (`mmproj` files) |
 | `kinetic-ktc` | the `.ktc` format: reader, writer, verification |
 | `kinetic-server` | the engine (chat template, sampling, tool calls) and the HTTP server |
 | `kinetic-cli` | the `kinetic` command |

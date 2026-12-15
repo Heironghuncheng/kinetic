@@ -1,14 +1,15 @@
 use std::cell::RefCell;
 
-use kinetic_cuda::{DeviceBuffer, DeviceMatrix, Flow, RmsNorm, MAX_BATCH};
+use kinetic_cuda::{Argmax, DeviceBuffer, DeviceMatrix, Flow, GemvInput, RmsNorm, MAX_BATCH};
 
 use super::host::clear_layer;
 use super::layer::CudaLayer;
 use super::scratch::{Spare, Work};
 use super::tensor::Part;
-use super::{batches, cuda_error, shape, CudaModel, Gpu};
-use crate::model::Mtp;
-use crate::LoadError;
+use super::{batches, cuda_error, shape, CudaModel, Embeddings, Gpu};
+use crate::mtp::Mtp;
+use crate::speculative::argmax;
+use crate::{LoadError, MtpState};
 
 /// The prediction block on the device; see [`Mtp`].
 pub(super) struct CudaMtp {
@@ -40,9 +41,29 @@ impl CudaMtp {
     }
 }
 
-/// The cache of a model's prediction block on the device, one entry per
-/// position fed.
-pub struct CudaMtpState {
+/// The cache of a model's prediction block, one entry per position fed: on
+/// the device, or on the host for a block the device does not hold.
+pub struct CudaMtpState(Block);
+
+enum Block {
+    Device(Box<DeviceMtpState>),
+    Host(Box<HostMtpState>),
+}
+
+/// A block run on the host, whose drafts the device's output head scores
+/// when it can.
+struct HostMtpState {
+    state: MtpState,
+    head: Option<DraftHead>,
+}
+
+struct DraftHead {
+    h: GemvInput,
+    logits: DeviceBuffer<f32>,
+    greedy: Argmax,
+}
+
+struct DeviceMtpState {
     len: usize,
     checkpoint: Option<usize>,
     work: Work,
@@ -52,25 +73,39 @@ pub struct CudaMtpState {
 impl CudaMtpState {
     /// Number of positions fed so far.
     pub fn len(&self) -> usize {
-        self.len
+        match &self.0 {
+            Block::Device(s) => s.len,
+            Block::Host(s) => s.state.len(),
+        }
     }
 
     pub fn is_empty(&self) -> bool {
-        self.len == 0
+        self.len() == 0
     }
 }
 
 impl CudaModel<'_> {
     /// Whether the model has a prediction block.
     pub fn has_mtp(&self) -> bool {
-        self.mtp.is_some()
+        self.host.has_mtp()
+    }
+
+    /// Whether the model's prediction block runs on the host.
+    pub fn mtp_on_host(&self) -> bool {
+        self.mtp.is_none() && self.host.has_mtp()
     }
 
     /// A state for feeding the prediction block as many positions as a
-    /// sequence holds, or `None` if the model has none.
+    /// sequence holds, or `None` if the model has none. A block the device
+    /// does not hold runs on the host.
     pub fn new_mtp_state(&self) -> kinetic_cuda::Result<Option<CudaMtpState>> {
         let Some(mtp) = &self.mtp else {
-            return Ok(None);
+            let Some(state) = self.host.new_mtp_state() else {
+                return Ok(None);
+            };
+            let head = self.draft_head()?;
+            let host = HostMtpState { state, head };
+            return Ok(Some(CudaMtpState(Block::Host(Box::new(host)))));
         };
         let rows = match mtp.spare {
             Some(_) => MAX_BATCH,
@@ -79,12 +114,14 @@ impl CudaModel<'_> {
         let Some(work) = self.new_mtp_work(rows)? else {
             return Ok(None);
         };
-        Ok(Some(CudaMtpState {
-            len: 0,
-            checkpoint: None,
-            work,
-            hidden: DeviceBuffer::new(&self.gpu.ctx, self.batch_rows() * self.n_embd)?,
-        }))
+        Ok(Some(CudaMtpState(Block::Device(Box::new(
+            DeviceMtpState {
+                len: 0,
+                checkpoint: None,
+                work,
+                hidden: DeviceBuffer::new(&self.gpu.ctx, self.batch_rows() * self.n_embd)?,
+            },
+        )))))
     }
 
     pub(super) fn new_mtp_work(&self, rows: usize) -> kinetic_cuda::Result<Option<Work>> {
@@ -109,6 +146,13 @@ impl CudaModel<'_> {
     /// Empties `state` for a new sequence in the same buffers, which saves
     /// the ~10 ms of freeing and allocating them on Windows.
     pub fn clear_mtp_state(&self, state: &mut CudaMtpState) -> kinetic_cuda::Result<()> {
+        let state = match &mut state.0 {
+            Block::Device(s) => s,
+            Block::Host(s) => {
+                s.state = self.host.new_mtp_state().expect("a prediction block");
+                return Ok(());
+            }
+        };
         state.len = 0;
         state.checkpoint = None;
         let stream = &self.gpu.stream;
@@ -119,10 +163,10 @@ impl CudaModel<'_> {
             .try_for_each(|s| clear_layer(s, stream))
     }
 
-    /// Feeds the prediction block one entry per row: the normalized hidden
-    /// state at a position and the token that followed it. Returns the
-    /// block's output after the last row, normalized for the output head.
-    /// See [`Model::mtp_forward`](crate::Model::mtp_forward).
+    /// Feeds the prediction block one entry per row: the hidden row at a
+    /// position and the token that followed it. Returns the block's row
+    /// after the last one, starting with its output normalized for the
+    /// output head. See [`Model::mtp_forward`](crate::Model::mtp_forward).
     ///
     /// Panics if the model has no prediction block.
     pub fn mtp_forward(
@@ -131,6 +175,10 @@ impl CudaModel<'_> {
         hidden: &[f32],
         tokens: &[u32],
     ) -> kinetic_cuda::Result<Vec<f32>> {
+        let state = match &mut state.0 {
+            Block::Device(s) => s,
+            Block::Host(s) => return Ok(self.host.mtp_forward(&mut s.state, hidden, tokens)),
+        };
         let mtp = self.mtp.as_ref().expect("model has no prediction block");
         let Some(spare) = mtp.spare.as_ref().filter(|_| tokens.len() > MAX_BATCH) else {
             return self.mtp_rows(state, hidden, tokens);
@@ -144,7 +192,7 @@ impl CudaModel<'_> {
 
     fn mtp_rows(
         &self,
-        state: &mut CudaMtpState,
+        state: &mut DeviceMtpState,
         hidden: &[f32],
         tokens: &[u32],
     ) -> kinetic_cuda::Result<Vec<f32>> {
@@ -203,34 +251,67 @@ impl CudaModel<'_> {
     }
 
     /// The greedy token of the output head restricted to its first `vocab`
-    /// rows, for a normalized hidden state from
-    /// [`CudaModel::mtp_forward`].
+    /// rows, for a row from [`CudaModel::mtp_forward`].
     pub fn draft_token(
         &self,
         state: &mut CudaMtpState,
         hidden: &[f32],
         vocab: usize,
     ) -> kinetic_cuda::Result<u32> {
+        let hidden = &hidden[..self.n_embd];
         let (k, stream) = (&self.gpu.kernels, &self.gpu.stream);
-        let s = &mut state.work.scratch;
         let rows = vocab.min(self.n_vocab());
-        s.h.upload(k, hidden, stream)?;
-        let h = match &self.head_folding {
-            Some(f) => f.fold(&self.gpu, &s.h, &mut s.folded, 1)?,
-            None => &s.h,
+        let (h, logits, greedy) = match &mut state.0 {
+            Block::Device(s) => {
+                let s = &mut s.work.scratch;
+                s.h.upload(k, hidden, stream)?;
+                let h = match &self.head_folding {
+                    Some(f) => f.fold(&self.gpu, &s.h, &mut s.folded, 1)?,
+                    None => &s.h,
+                };
+                (h, &mut s.logits, &mut s.greedy)
+            }
+            Block::Host(s) => match &mut s.head {
+                Some(head) => {
+                    head.h.upload(k, hidden, stream)?;
+                    (&head.h, &mut head.logits, &mut head.greedy)
+                }
+                None => return Ok(argmax(&self.host.draft_logits(hidden, vocab))),
+            },
         };
-        k.gemv_rows(self.head(), rows, h, 0..1, &mut s.logits, stream)?;
-        k.argmax(&s.logits, rows, 1, &mut s.greedy, stream)?;
+        k.gemv_rows(self.head(), rows, h, 0..1, logits, stream)?;
+        k.argmax(logits, rows, 1, greedy, stream)?;
         let mut token = [0];
-        s.greedy.best().copy_range_to(0, &mut token)?;
+        greedy.best().copy_range_to(0, &mut token)?;
         Ok(token[0])
     }
 
-    pub fn mtp_checkpoint(&self, state: &mut CudaMtpState) -> kinetic_cuda::Result<()> {
-        if let Some(start) = state.checkpoint {
-            self.mtp_rollback(state, state.len - start, state.len - start)?;
+    /// Buffers for scoring drafts with the output head on the device, or
+    /// `None` where it is folded or shares a table left on the host.
+    fn draft_head(&self) -> kinetic_cuda::Result<Option<DraftHead>> {
+        let on_device = self.output.is_some() || matches!(self.embd, Embeddings::Device(_));
+        if self.head_folding.is_some() || !on_device {
+            return Ok(None);
         }
-        state.checkpoint = Some(state.len);
+        let (ctx, vocab) = (&self.gpu.ctx, self.n_vocab());
+        Ok(Some(DraftHead {
+            h: GemvInput::batch(ctx, self.n_embd, 1)?,
+            logits: DeviceBuffer::new(ctx, vocab)?,
+            greedy: Argmax::new(ctx, 1, vocab)?,
+        }))
+    }
+
+    pub fn mtp_checkpoint(&self, state: &mut CudaMtpState) -> kinetic_cuda::Result<()> {
+        match &mut state.0 {
+            Block::Host(s) => self.host.mtp_checkpoint(&mut s.state),
+            Block::Device(s) => {
+                if let Some(start) = s.checkpoint {
+                    let fed = s.len - start;
+                    self.device_rollback(s, fed, fed)?;
+                }
+                s.checkpoint = Some(s.len);
+            }
+        }
         Ok(())
     }
 
@@ -239,6 +320,21 @@ impl CudaModel<'_> {
     pub fn mtp_rollback(
         &self,
         state: &mut CudaMtpState,
+        fed: usize,
+        keep: usize,
+    ) -> kinetic_cuda::Result<()> {
+        match &mut state.0 {
+            Block::Host(s) => {
+                self.host.mtp_rollback(&mut s.state, fed, keep);
+                Ok(())
+            }
+            Block::Device(s) => self.device_rollback(s, fed, keep),
+        }
+    }
+
+    fn device_rollback(
+        &self,
+        state: &mut DeviceMtpState,
         fed: usize,
         keep: usize,
     ) -> kinetic_cuda::Result<()> {

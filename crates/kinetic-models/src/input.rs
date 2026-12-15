@@ -65,8 +65,7 @@ impl Model<'_> {
                         "image rows of the wrong size"
                     );
                     x.extend_from_slice(rows);
-                    // image rows take the padding token's per-layer input
-                    tokens.extend(std::iter::repeat_n(0, width * height));
+                    tokens.extend(std::iter::repeat_n(self.image_token, width * height));
                     grid.extend(
                         (0..height)
                             .flat_map(|r| (0..width).map(move |c| [next, next + r, next + c])),
@@ -182,7 +181,9 @@ mod tests {
             }],
             mtp: None,
             network: None,
+            streams: None,
             grid_rope,
+            image_token: 0,
             taps: Vec::new(),
             shortlist: Default::default(),
             convoy: Default::default(),

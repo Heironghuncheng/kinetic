@@ -6,6 +6,7 @@
 //! other types fall back to dequantizing each row to f32, which is also the
 //! reference the fast kernels are tested against.
 
+mod erf;
 mod fdot;
 mod kdot;
 mod kernel_input;
@@ -18,6 +19,7 @@ mod q8k;
 use kinetic_quant::{dequantize, Matrix};
 use rayon::prelude::*;
 
+pub use erf::{erf, gelu_erf};
 pub use kernel_input::kernel_input;
 pub use matmul::{matmul, matmul_many};
 pub use ops::*;

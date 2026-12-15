@@ -19,11 +19,17 @@ pub trait Predictor: Target {
     /// Positions fed to the block so far.
     fn mtp_len(&self, state: &Self::MtpState) -> usize;
 
+    /// Whether the block runs on the host while the model runs elsewhere,
+    /// which makes every draft cost about as much as a step.
+    fn mtp_on_host(&self) -> bool {
+        false
+    }
+
     /// See [`Model::mtp_forward`].
     fn mtp_forward(&self, state: &mut Self::MtpState, hidden: &[f32], tokens: &[u32]) -> Vec<f32>;
 
     /// The greedy token of the output head restricted to its first `vocab`
-    /// rows, for a hidden state from [`Predictor::mtp_forward`]; see
+    /// rows, for a row from [`Predictor::mtp_forward`]; see
     /// [`Model::draft_logits`].
     fn draft_token(&self, state: &mut Self::MtpState, hidden: &[f32], vocab: usize) -> u32;
 
@@ -49,7 +55,7 @@ impl Predictor for Model<'_> {
     }
 
     fn draft_token(&self, _state: &mut MtpState, hidden: &[f32], vocab: usize) -> u32 {
-        argmax(&self.draft_logits(hidden, vocab))
+        argmax(&self.draft_logits(&hidden[..self.n_embd()], vocab))
     }
 
     fn mtp_checkpoint(&self, state: &mut MtpState) {
@@ -67,8 +73,10 @@ impl Predictor for Model<'_> {
 /// tried first, since a match there is free and usually long.
 pub struct MtpDrafter<M: Predictor> {
     state: M::MtpState,
-    /// Hidden states of positions not yet fed to the block.
+    /// Hidden rows of positions not yet fed to the block.
     pending: Vec<f32>,
+    /// Positions in `pending`.
+    rows: usize,
     /// Most tokens drafted by chaining the block.
     pub depth: usize,
     /// Drafts only consider this many tokens of the vocabulary.
@@ -82,28 +90,26 @@ impl<M: Predictor> MtpDrafter<M> {
         Some(MtpDrafter {
             state: model.new_mtp_state()?,
             pending: Vec::new(),
+            rows: 0,
             depth: 2,
             draft_vocab: 32768,
             // Only long matches: they beat the block on repeated text and
             // rarely misfire on new text.
-            lookup: Some(Lookup {
-                max_ngram: 4,
-                min_ngram: 3,
-            }),
+            lookup: Some(Lookup::new(3, 4)),
         })
     }
 }
 
 impl<M: Predictor> Drafter<M> for MtpDrafter<M> {
-    fn observe(&mut self, _model: &M, _tokens: &[u32], hidden: &[f32]) {
+    fn observe(&mut self, _model: &M, tokens: &[u32], hidden: &[f32]) {
         self.pending.extend_from_slice(hidden);
+        self.rows += tokens.len();
     }
 
     fn propose(&mut self, model: &M, context: &[u32], limit: usize) -> Vec<u32> {
         // The block's cache must cover every position, so it is fed even
         // when the lookup supplies the draft.
-        let d = model.n_embd();
-        let n = self.pending.len() / d;
+        let n = self.rows;
         if n == 0 {
             return Vec::new();
         }
@@ -113,6 +119,7 @@ impl<M: Predictor> Drafter<M> for MtpDrafter<M> {
         let following = &context[context.len() - n..];
         let mut hidden = model.mtp_forward(&mut self.state, &self.pending, following);
         self.pending.clear();
+        self.rows = 0;
 
         if let Some(draft) = self
             .lookup
@@ -140,5 +147,6 @@ impl<M: Predictor> Drafter<M> for MtpDrafter<M> {
     fn reset(&mut self, model: &M) {
         model.clear_mtp_state(&mut self.state);
         self.pending.clear();
+        self.rows = 0;
     }
 }

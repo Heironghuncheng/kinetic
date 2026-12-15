@@ -124,6 +124,7 @@ pub(crate) fn apply(
 fn for_each_rope(mixer: &mut Mixer, f: &mut impl FnMut(&mut Rope)) {
     match mixer {
         Mixer::Attention(a) if a.window.is_none() && a.rope.dims > 0 => f(&mut a.rope),
+        Mixer::Sparse(s) if s.attention.rope.dims > 0 => f(&mut s.attention.rope),
         Mixer::Parallel(ms) => ms.iter_mut().for_each(|m| for_each_rope(m, f)),
         _ => {}
     }

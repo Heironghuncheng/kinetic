@@ -122,6 +122,8 @@ fn attention_outputs(
                 head_gate: (!shape.interleaved_gate).then_some(&gates),
                 scratch: &mut scratch,
                 out: &mut out,
+                keep: None,
+                paged: None,
             };
             gpu.kernels
                 .attention(params, io, &mut cache, &batch, &gpu.stream)
@@ -249,6 +251,7 @@ fn chunked_delta_rule_matches_steps() {
         head_v_dim: 128,
         conv_taps: 4,
         eps: 1e-6,
+        sigmoid_gate: false,
     };
     let total = PROMPT + MAX_BATCH;
     let (ch, vd, nv) = (shape.channels(), shape.value_dim(), shape.n_v_heads);

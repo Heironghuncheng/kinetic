@@ -12,6 +12,8 @@ use super::{frame, quit, Term};
 pub enum Action {
     Chat,
     Serve,
+    /// Serve, and open the console in the browser.
+    Console,
     Bench,
     Info,
 }

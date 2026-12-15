@@ -18,6 +18,8 @@ impl MixerState {
                 .chain(s.convs.iter().map(|c| &c.past))
                 .map(|b| &b[..])
                 .collect(),
+            MixerState::Sparse(s) => vec![&s.kv.k, &s.kv.v, &s.keys.k],
+            MixerState::Ngram(s) => vec![&s.tokens.past, &s.conv.past],
         }
     }
 
@@ -33,6 +35,8 @@ impl MixerState {
                 .into_iter()
                 .chain(s.convs.iter_mut().map(|c| &mut c.past))
                 .collect(),
+            MixerState::Sparse(s) => vec![&mut s.kv.k, &mut s.kv.v, &mut s.keys.k],
+            MixerState::Ngram(s) => vec![&mut s.tokens.past, &mut s.conv.past],
         }
     }
 }
@@ -57,6 +61,15 @@ impl Mixer<'_> {
             ],
             Mixer::Parallel(ms) => ms.iter().flat_map(|m| m.buffer_lens(pos)).collect(),
             Mixer::Relative(a) => a.buffer_lens(pos),
+            Mixer::Sparse(s) => {
+                let a = &s.attention;
+                let kv = pos * a.n_head_kv * a.head_dim;
+                vec![kv, kv, pos * s.head_dim]
+            }
+            Mixer::Ngram(g) => {
+                let n = g.new_state();
+                vec![n.tokens.past.len(), n.conv.past.len()]
+            }
         }
     }
 
@@ -65,6 +78,7 @@ impl Mixer<'_> {
     pub fn needs_mark(&self) -> bool {
         match self {
             Mixer::Attention(a) => a.window.is_some(),
+            Mixer::Sparse(_) => false,
             Mixer::Parallel(ms) => ms.iter().any(Mixer::needs_mark),
             _ => true,
         }
@@ -76,10 +90,13 @@ impl Mixer<'_> {
     pub fn truncates_in_place(&self, pos: usize) -> bool {
         match self {
             Mixer::Attention(a) => a.window.is_none_or(|w| pos <= w),
+            Mixer::Sparse(_) => true,
             Mixer::Parallel(ms) => ms.iter().all(|m| m.truncates_in_place(pos)),
-            Mixer::DeltaNet(_) | Mixer::ShortConv(_) | Mixer::Mamba2(_) | Mixer::Relative(_) => {
-                false
-            }
+            Mixer::DeltaNet(_)
+            | Mixer::ShortConv(_)
+            | Mixer::Mamba2(_)
+            | Mixer::Relative(_)
+            | Mixer::Ngram(_) => false,
         }
     }
 
@@ -91,6 +108,14 @@ impl Mixer<'_> {
                 let n = len * a.n_head_kv * a.head_dim;
                 c.k.truncate(n);
                 c.v.truncate(n);
+            }
+            (Mixer::Sparse(a), MixerState::Sparse(s)) => {
+                let kv = &a.attention;
+                let n = len * kv.n_head_kv * kv.head_dim;
+                s.kv.k.truncate(n);
+                s.kv.v.truncate(n);
+                s.keys.k.truncate(len * a.head_dim);
+                s.grid.truncate(len);
             }
             (Mixer::Parallel(ms), MixerState::Parallel(ss)) => {
                 ms.iter().zip(ss).for_each(|(m, s)| m.truncate(s, len))

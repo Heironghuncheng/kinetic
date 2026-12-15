@@ -381,10 +381,10 @@ pub fn validate_messages(messages: &[Value]) -> Result<(), ApiError> {
             Some(Value::Array(parts)) => {
                 for p in parts {
                     match p.get("type").and_then(Value::as_str) {
-                        Some("text" | "image_url") => {}
+                        Some("text" | "image_url" | "input_audio") => {}
                         _ => {
                             return Err(ApiError::invalid(
-                                "content parts must be text or image_url",
+                                "content parts must be text, image_url or input_audio",
                             ))
                         }
                     }
@@ -423,6 +423,30 @@ pub fn images(messages: &[Value]) -> Result<Vec<Vec<u8>>, ApiError> {
                 })?
                 .1;
             base64::decode(data).ok_or_else(|| ApiError::invalid("an image is not valid base64"))
+        })
+        .collect()
+}
+
+/// The sounds in `messages`, in order: the WAV files of their `input_audio`
+/// parts, inline as base64.
+pub fn audio(messages: &[Value]) -> Result<Vec<Vec<u8>>, ApiError> {
+    let parts = messages
+        .iter()
+        .filter_map(|m| m.get("content").and_then(Value::as_array))
+        .flatten()
+        .filter(|p| p.get("type").and_then(Value::as_str) == Some("input_audio"));
+    parts
+        .map(|p| {
+            let audio = p.get("input_audio");
+            let format = audio.and_then(|a| a.get("format")).and_then(Value::as_str);
+            if format.is_some_and(|f| f != "wav") {
+                return Err(ApiError::invalid("input_audio.format must be wav"));
+            }
+            let data = audio
+                .and_then(|a| a.get("data"))
+                .and_then(Value::as_str)
+                .ok_or_else(|| ApiError::invalid("input_audio.data is missing"))?;
+            base64::decode(data).ok_or_else(|| ApiError::invalid("a sound is not valid base64"))
         })
         .collect()
 }
@@ -623,11 +647,11 @@ mod tests {
     }
 
     #[test]
-    fn message_content_is_text_or_images() {
+    fn message_content_is_text_images_or_sound() {
         let parts = json!([{"role": "user", "content": [{"type": "text", "text": "Hi"}]}]);
         validate_messages(parts.as_array().unwrap()).unwrap();
-        let audio = json!([{"role": "user", "content": [{"type": "input_audio"}]}]);
-        assert!(validate_messages(audio.as_array().unwrap()).is_err());
+        let video = json!([{"role": "user", "content": [{"type": "video_url"}]}]);
+        assert!(validate_messages(video.as_array().unwrap()).is_err());
         assert!(validate_messages(&[json!({"content": "no role"})]).is_err());
         assert!(validate_messages(&[]).is_err());
     }
@@ -648,6 +672,32 @@ mod tests {
         );
         for bad in ["https://example.com/a.png", "data:image/png;base64,***"] {
             assert!(images(image(bad).as_array().unwrap()).is_err(), "{bad}");
+        }
+    }
+
+    #[test]
+    fn sounds_come_inline_as_wav() {
+        let sound = |audio: Value| {
+            json!([{"role": "user", "content": [
+                {"type": "text", "text": "Transcribe this."},
+                {"type": "input_audio", "input_audio": audio},
+            ]}])
+        };
+        let ok = sound(json!({"data": "S2luZXRpYw==", "format": "wav"}));
+        validate_messages(ok.as_array().unwrap()).unwrap();
+        assert_eq!(
+            audio(ok.as_array().unwrap()).unwrap(),
+            [b"Kinetic".to_vec()]
+        );
+        for bad in [
+            json!({"data": "S2luZXRpYw==", "format": "mp3"}),
+            json!({"data": "***"}),
+            json!({"format": "wav"}),
+        ] {
+            assert!(
+                audio(sound(bad.clone()).as_array().unwrap()).is_err(),
+                "{bad}"
+            );
         }
     }
 

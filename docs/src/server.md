@@ -49,7 +49,7 @@ curl http://127.0.0.1:8080/v1/chat/completions -H "Content-Type: application/jso
 ```
 
 The messages go through the model's own chat template. Content is a string
-or a list of parts of type `text` and `image_url`.
+or a list of parts of type `text`, `image_url` and `input_audio`.
 
 | Field | Meaning |
 |---|---|
@@ -208,7 +208,8 @@ may use one of `grammar` and `response_format`, not both.
 
 `"receipt": true` on `/v1/chat/completions` or `/v1/completions` adds a
 `receipt` object to the response (to the last chunk of a stream) that
-`kinetic verify-receipt` can rerun; see [Receipts](receipts.md). A request
+`kinetic verify-receipt` or [`/v1/receipts/verify`](#verifying-receipts)
+can check; see [Receipts](receipts.md). A request
 without a `seed` gets a fresh one, recorded in the receipt. Receipts are
 signed when the server was started with `--sign-key`. Requests with images
 cannot have a receipt yet.
@@ -220,6 +221,45 @@ curl http://127.0.0.1:8080/v1/chat/completions -H "Content-Type: application/jso
 }' | python -c "import json,sys; json.dump(json.load(sys.stdin)['receipt'], open('answer.json','w'))"
 kinetic verify-receipt answer.json
 ```
+
+### Verifying receipts
+
+`POST /v1/receipts/verify` checks a receipt against the model the server
+holds, the way `kinetic verify-receipt` does: in one pass, exactly when the
+receipt's build, device class and load settings are the server's, and by
+margin across devices otherwise ([Receipts](receipts.md#verifying)). The
+body is the receipt itself, or an object with the receipt as `receipt` and
+any of `check` (`auto`, the default, `exact` or `across`) and `tolerance`
+(nats per logit, 0.5 by default). The server refuses a receipt made with
+another model file, by BLAKE3, and one whose hashes or signature do not
+match. The check takes a slot like any request.
+
+```sh
+curl http://127.0.0.1:8080/v1/receipts/verify -H "Content-Type: application/json" -d @answer.json
+```
+
+```json
+{
+  "object": "receipt.verification",
+  "verified": true,
+  "signature": {"valid": true, "public_key": "8e79e51c11472a6cffd70635753a7cce14c4335e1f18435459c3ebb35b3f720b"},
+  "model": {"file": "LFM3-1.7B-Q4_K_M.gguf", "blake3": "f4240740be2392a21da1668fab289a441684b47db70bd96d8f863b576f44bfb4"},
+  "verdicts": [{
+    "verdict": "identical", "check": "exact", "device": "cpu-x86_64-avx2",
+    "tokens": 18, "matched": 18, "reasons": [],
+    "blake3": "7bd0632303b6fcbdb7f440d8c19415fa73e0afacd6e941137104bf438ebd8662"
+  }]
+}
+```
+
+`verdicts` holds one verdict, or two when an exact check on the receipt's
+device class differs along with the build or load settings and the check
+across devices follows; `verified` is the last one's. A verdict is
+`identical` or `differs` for an exact check, `consistent` or `inconsistent`
+for one across devices, with `difference` (`position`, the `receipt`'s
+token, the token chosen `here`, and across devices its `margin`) where the
+output parts from the receipt, `near_ties` across devices, and `reasons`,
+what differs between the receipt and the server besides the output.
 
 ### Reasoning
 
@@ -245,6 +285,21 @@ fetches nothing.
 {"role": "user", "content": [
   {"type": "text", "text": "What is in this picture?"},
   {"type": "image_url", "image_url": {"url": "data:image/png;base64,iVBORw0KGgo..."}}
+]}
+```
+
+### Audio
+
+Started with a projector that holds an audio tower (LFM3-Omni's, for
+one), a model hears WAV files given as `input_audio` parts, in base64. The
+WAV may hold 8, 16, 24 or 32-bit integer or 32 or 64-bit float samples at
+any rate; channels are averaged and the rate converted to the encoder's.
+`/props` reports `"audio": true`.
+
+```json
+{"role": "user", "content": [
+  {"type": "input_audio", "input_audio": {"data": "UklGRi...", "format": "wav"}},
+  {"type": "text", "text": "Transcribe this."}
 ]}
 ```
 
@@ -419,6 +474,32 @@ generation speed since start), `requests_processing` and
 ```sh
 curl -s localhost:8080/metrics | grep -v '^#'
 ```
+
+## Console
+
+Open `http://127.0.0.1:8080/console/` in a browser while a text model is
+served, or start the server with `kinetic serve <model> --open`, or pick the
+**Console** tile on the home screen, to have it open there. The page shows the model's layers and where their weights live, how
+fast it reads prompts and writes, the last requests, and a chat on the
+server's own `/v1/chat/completions`. It is built into the binary and loads
+nothing from the network. It reads three JSON endpoints, which other tools
+can read too:
+
+| Endpoint | Returns |
+|---|---|
+| `GET /console/model` | the model's name, architecture, parameters, file bytes, context and device; `layers`, each with its `kind` and tensors (`name`, `role`, `type`, `dims`, `bytes`, `place`), and for a mixture of experts `experts` with `count`, `used`, bytes and type of one expert and one `place` letter per expert; and `globals`, the embedding, head and other tensors outside the layers |
+| `GET /console/stats` | `decode_tps` and `prompt_tps` of the requests running or the one that just finished, `busy` and `slots`, `tokens_per_pass` (tokens written per decode step since start) and `reused_tokens` (prompt tokens reused from the cache since start); for a mixture of experts on CUDA also `hit_rate` (the share of picked experts found on the GPU since load), `active` (by layer number, the experts the latest token picked, while some experts live off the GPU) and `step` (one token of the latest request: `name`, `ms` and `place` of each part, the host running experts, waiting on the GPU, copies to the GPU and everything else) |
+| `GET /console/requests` | the last 200 requests finished, newest first: `time` (milliseconds since the epoch), `id`, `endpoint`, `prompt`, `cached` and `output` tokens, `tps` while writing and `ms` for prompt and output |
+
+A `place` is `gpu`, `ram` or `disk` (`g`, `r` or `d` for experts), as the
+backend put the weight. On the CPU every weight is in `ram`. On CUDA and
+Vulkan the layers the GPU runs are in `gpu` and the rest in `ram`; on CUDA an
+expert is `g` while the expert cache holds it, so the letters change as the
+cache does, and on Vulkan a layer's experts are all `g` or all `r`. Backends
+that do not say where they keep their weights answer `/console/model` with
+404. With
+`--api-key` the console's paths need the key like every other route, which a
+browser does not send.
 
 ## Security
 

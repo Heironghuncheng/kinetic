@@ -10,10 +10,14 @@ const FALL: f32 = 0.3;
 /// forgotten, so a pass judged dear on a busy moment is tried again.
 const STALE: usize = 64;
 
+/// Drafting that takes less than this share of a plain step is cheap.
+const CHEAP_DRAFTING: f32 = 0.05;
+
 /// What a decode step costs by the rows its pass runs, measured on the
 /// model as it decodes, so whatever makes a wide pass dear on this model
 /// and placement counts: layers or experts on the CPU, passes a recorded
-/// step would have saved, rollbacks, a slow drafter.
+/// step would have saved, rollbacks; and what drafting costs, which only a
+/// step that drafts pays.
 #[derive(Clone, Debug, Default)]
 pub struct Costs {
     /// Seconds of a one-row step.
@@ -25,6 +29,8 @@ pub struct Costs {
     /// Row counts a step has run with. The first step of each warms up
     /// what it touches, so it is not counted.
     seen: Vec<bool>,
+    /// Seconds of asking the drafter for one draft.
+    drafting: Option<f32>,
     fixed: bool,
 }
 
@@ -37,6 +43,7 @@ impl Costs {
             ratios: ratios.iter().map(|&r| Some((r, 0))).collect(),
             steps: 0,
             seen: Vec::new(),
+            drafting: None,
             fixed: true,
         }
     }
@@ -69,6 +76,30 @@ impl Costs {
         }
     }
 
+    /// What each row count measured costs in one-row steps, from two rows.
+    pub fn ratios(&self) -> Vec<(usize, f32)> {
+        let measured = |(i, r): (usize, &Option<(f32, usize)>)| r.map(|(x, _)| (i + 2, x));
+        self.ratios
+            .iter()
+            .enumerate()
+            .filter_map(measured)
+            .collect()
+    }
+
+    /// Counts a draft that took `took` to make.
+    pub fn record_drafting(&mut self, took: Duration) {
+        follow(&mut self.drafting, took.as_secs_f32());
+    }
+
+    /// Whether drafting costs next to nothing beside a plain step, so that
+    /// asking for drafts that are not verified loses nothing.
+    pub fn drafting_is_cheap(&self) -> bool {
+        match (self.drafting, self.plain) {
+            (Some(d), Some(p)) => d < CHEAP_DRAFTING * p,
+            _ => true,
+        }
+    }
+
     /// What a step of `rows` rows costs in one-row steps: as measured, else
     /// on the line between the nearest measured row counts around it, else
     /// what the nearest below costs, so a longer draft is tried before it is
@@ -97,17 +128,19 @@ impl Costs {
 
     /// How many leading tokens of a draft whose tokens come true with the
     /// chances given, each with all before it, to verify: the number that
-    /// gives the most tokens per second expected, zero when a plain step
-    /// gives as many. Zero too until a plain step was measured.
+    /// gives the most tokens per second expected, drafting included, zero
+    /// when a plain step that drafts nothing gives as many. Zero too until a
+    /// plain step was measured.
     pub fn best_len(&self, chances: &[f32]) -> usize {
-        if self.plain.is_none() {
+        let Some(plain) = self.plain else {
             return 0;
-        }
+        };
+        let drafting = self.drafting.map_or(0.0, |d| d / plain);
         let mut best = (0, 1.0);
         let mut expected = 1.0;
         for (k, &chance) in chances.iter().enumerate() {
             expected += chance;
-            let rate = expected / self.ratio(k + 2);
+            let rate = expected / (self.ratio(k + 2) + drafting);
             if rate > best.1 {
                 best = (k + 1, rate);
             }
@@ -192,6 +225,18 @@ mod tests {
             costs.record(3, Duration::from_millis(11));
         }
         assert!(costs.ratio(3) < 1.2);
+    }
+
+    /// A draft that takes as long as a plain step must save more than one
+    /// step to pay.
+    #[test]
+    fn drafting_counts_against_a_draft() {
+        let mut costs = measured(&[(1, 10.0), (2, 12.0)]);
+        assert_eq!(costs.best_len(&[0.9]), 1);
+        costs.record_drafting(Duration::from_millis(10));
+        assert_eq!(costs.best_len(&[0.9]), 0);
+        assert_eq!(costs.best_len(&[1.0, 1.0]), 2);
+        assert!(!costs.drafting_is_cheap());
     }
 
     /// A row count judged too dear is tried again once its cost is stale.

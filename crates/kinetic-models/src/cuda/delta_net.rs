@@ -7,7 +7,7 @@ use super::fold::CudaFolding;
 use super::scratch::{by_width, Needs, Scratch};
 use super::tensor::{pick, scaled, shifted, upload_cols, upload_rows, Held, Part};
 use super::{cuda_error, Gpu};
-use crate::blocks::DeltaNet;
+use crate::blocks::{DeltaNet, OutGate};
 use crate::LoadError;
 
 /// Gated delta-rule linear attention on the device; see [`DeltaNet`].
@@ -73,6 +73,7 @@ impl CudaDeltaNet {
                 head_v_dim: hv,
                 conv_taps: d.conv_taps,
                 eps: d.eps,
+                sigmoid_gate: d.out_gate == OutGate::Sigmoid,
             },
             qkv: rows(&d.qkv, &channels)?,
             z: rows(&d.z, &v_runs)?,

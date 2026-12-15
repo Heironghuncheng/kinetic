@@ -50,6 +50,7 @@ fn state_builds_while_another_thread_records() {
         head_v_dim: 128,
         conv_taps: 4,
         eps: 1e-6,
+        sigmoid_gate: false,
     };
     // A second stream, as a second model on the device has.
     let other = Stream::new(&gpu.ctx).unwrap();

@@ -2,13 +2,14 @@
 
 use std::time::Instant;
 
-use kinetic_models::speculative::{Decoder, Ensemble, Policy};
+use kinetic_models::speculative::{Companion, CompanionDrafter, Decoder, Ensemble, Policy};
 use kinetic_models::warm::Warm;
-use kinetic_models::{Model, State};
+use kinetic_models::{LoadError, Model, State};
 
 use crate::backend::{image_inputs, Backend, Job, PromptImage, Timings};
-use crate::drafter::{self, Source};
+use crate::drafter::{self, SendDrafter, Source};
 use crate::sequence::{self, Run, Sequence, PREFILL_CHUNK, PREFILL_GRID};
+use crate::Place;
 
 /// Runs a [`Model`] on the CPU with lossless speculative decoding: greedy
 /// requests produce exactly the plain greedy tokens, and sampled ones draw
@@ -19,7 +20,7 @@ use crate::sequence::{self, Run, Sequence, PREFILL_CHUNK, PREFILL_GRID};
 /// an earlier one left behind.
 pub struct CpuBackend<'a> {
     model: &'a Model<'a>,
-    decoder: Decoder<Ensemble<Source<Model<'a>>>>,
+    decoder: Decoder<Ensemble<Source<Model<'a>, SendDrafter<'a, Model<'a>>>>>,
     cached: Option<Sequence<State>>,
     /// The length `cached` had when it began to run ahead of a request.
     ahead: Option<usize>,
@@ -43,6 +44,22 @@ impl<'a> CpuBackend<'a> {
             ahead: None,
             warm: None,
         }
+    }
+
+    /// [`CpuBackend::new`] that also drafts with `companion`, a drafter
+    /// published for the model. `model` must return the hidden states the
+    /// companion reads, which
+    /// [`companion_taps`](kinetic_models::speculative::companion_taps) gives.
+    pub fn with_companion(
+        model: &'a Model<'a>,
+        companion: Box<dyn Companion + Send + 'a>,
+    ) -> Result<Self, LoadError> {
+        let mut drafter = CompanionDrafter::tapped(companion, model)?;
+        drafter.lookup = None;
+        Ok(CpuBackend {
+            decoder: drafter::decoder_with(model, Some(Box::new(drafter))),
+            ..CpuBackend::new(model)
+        })
     }
 
     /// A backend that never drafts, so every token costs one forward pass,
@@ -357,6 +374,10 @@ impl Backend for CpuBackend<'_> {
     ) -> Timings {
         let _seat = self.model.seat();
         sequence::generate(self, prompt, job, emit)
+    }
+
+    fn place(&self, _tensor: &str) -> Option<Place> {
+        Some(Place::Ram)
     }
 
     fn logits(&mut self, tokens: &[u32], all_rows: bool) -> Result<Vec<f32>, String> {

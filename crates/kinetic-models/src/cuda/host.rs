@@ -9,7 +9,7 @@ use kinetic_cuda::{HostState, KvCache, Stream};
 use super::layer::{CudaLayer, CudaMixer, LayerState};
 use super::scratch::Work;
 use super::tensor::{join, part_of, Held};
-use super::{CudaModel, CudaState};
+use super::{CudaModel, CudaState, Gpu};
 use crate::blocks::MixerState;
 use crate::device_state::{past_to_ring, ring_to_past, slots_to_window, window_to_slots};
 use crate::model::Mark;
@@ -62,6 +62,19 @@ impl CudaMixer {
                 }
                 out
             }
+            (CudaMixer::Sparse(a), LayerState::Sparse(s)) => a.save(s, pos)?,
+            (CudaMixer::Ngram(g), LayerState::Ngram(s)) => {
+                let (channels, window) = g.conv();
+                let past = (0..g.context() - 1).map(|i| {
+                    let p = (pos + i).checked_sub(g.context() - 1);
+                    p.map_or(0.0, |p| (s.tokens[p] + 1) as f32)
+                });
+                let ring = s.ring.save()?;
+                vec![
+                    past.collect(),
+                    ring_to_past(&ring, s.ring.rows(), channels, window, pos),
+                ]
+            }
             _ => unreachable!("state does not belong to this mixer"),
         })
     }
@@ -70,6 +83,7 @@ impl CudaMixer {
     /// gives them, and returns the buffers it did not use.
     fn load<'b>(
         &self,
+        gpu: &Gpu,
         state: &mut LayerState,
         pos: usize,
         bufs: &'b [&'b [f32]],
@@ -107,7 +121,7 @@ impl CudaMixer {
             (CudaMixer::Parallel(ms), LayerState::Parallel(ss)) => {
                 let mut rest = bufs;
                 for (m, s) in ms.iter().zip(ss) {
-                    rest = m.load(s, pos, rest)?;
+                    rest = m.load(gpu, s, pos, rest)?;
                 }
                 Ok(rest)
             }
@@ -118,6 +132,23 @@ impl CudaMixer {
                     conv.load(&ring(conv.ring_rows(), shape, past))?;
                 }
                 Ok(&bufs[6..])
+            }
+            (CudaMixer::Sparse(a), LayerState::Sparse(s)) => {
+                a.load(gpu, s, pos, [bufs[0], bufs[1], bufs[2]])?;
+                Ok(&bufs[3..])
+            }
+            (CudaMixer::Ngram(g), LayerState::Ngram(s)) => {
+                let back = g.context() - 1;
+                s.tokens = vec![0; pos];
+                for (i, &t) in bufs[0].iter().enumerate() {
+                    if let (Some(p), true) = ((pos + i).checked_sub(back), t > 0.0) {
+                        s.tokens[p] = t as u32 - 1;
+                    }
+                }
+                let (channels, window) = g.conv();
+                s.ring
+                    .load(&past_to_ring(bufs[1], channels, window, pos, s.ring.rows()))?;
+                Ok(&bufs[2..])
             }
             _ => unreachable!("state does not belong to this mixer"),
         }
@@ -176,6 +207,11 @@ pub(super) fn clear_layer(state: &mut LayerState, stream: &Stream) -> kinetic_cu
         LayerState::Mamba2(s) => s.clear(stream),
         LayerState::Parallel(ss) => ss.iter_mut().try_for_each(|s| clear_layer(s, stream)),
         LayerState::Relative(s) => s.convs.iter_mut().try_for_each(|c| c.clear(stream)),
+        LayerState::Sparse(_) => Ok(()),
+        LayerState::Ngram(s) => {
+            s.tokens.clear();
+            s.ring.clear(stream)
+        }
     }
 }
 
@@ -274,8 +310,9 @@ impl CudaModel<'_> {
         let marks = &state.marks;
         let saved = |i: usize| mark.and_then(|m| marks[m].layers[i].as_ref());
         for i in 0..self.whole_layers() {
-            if let Some(s) = saved(self.front + i) {
-                self.load_layer(&mut state.work, i, to, &s.buffers())?;
+            match saved(self.front + i) {
+                Some(s) => self.load_layer(&mut state.work, i, to, &s.buffers())?,
+                None => self.cut_sparse(&mut state.work, i, to)?,
             }
         }
         state.marks.retain(|m| m.pos <= to);
@@ -361,6 +398,21 @@ impl CudaModel<'_> {
             .collect())
     }
 
+    /// Drops what device layer `i`'s sparse attention in `work` keeps past
+    /// `pos` tokens, in a rollback with no state of the layer to restore.
+    fn cut_sparse(&self, work: &mut Work, i: usize, pos: usize) -> kinetic_cuda::Result<()> {
+        if self.tensor {
+            return Ok(());
+        }
+        match self.device_layers(work).nth(i) {
+            Some((_, layer, LayerState::Sparse(s))) => match &layer.mixer {
+                CudaMixer::Sparse(a) => a.cut(s, pos),
+                _ => Ok(()),
+            },
+            _ => Ok(()),
+        }
+    }
+
     /// Loads device layer `i`'s state in `work` from the CPU buffers
     /// `bufs` after `pos` tokens, a part of them on each device when split.
     fn load_layer(
@@ -371,20 +423,20 @@ impl CudaModel<'_> {
         bufs: &[&[f32]],
     ) -> kinetic_cuda::Result<()> {
         if !self.tensor {
-            let (_, layer, ls) = self.device_layers(work).nth(i).expect("a device layer");
-            return layer.mixer.load(ls, pos, bufs).map(|_| ());
+            let (gpu, layer, ls) = self.device_layers(work).nth(i).expect("a device layer");
+            return layer.mixer.load(gpu, ls, pos, bufs).map(|_| ());
         }
         let shards = self.shards.iter().zip(work.shards.iter_mut());
-        let parts = std::iter::once((&self.layers[i], &mut work.layers[i]))
-            .chain(shards.map(|(sh, w)| (&sh.layers[i], &mut w.layers[i])));
-        for (layer, ls) in parts {
+        let parts = std::iter::once((&self.gpu, &self.layers[i], &mut work.layers[i]))
+            .chain(shards.map(|(sh, w)| (&sh.gpu, &sh.layers[i], &mut w.layers[i])));
+        for (gpu, layer, ls) in parts {
             let own: Vec<Vec<f32>> = bufs
                 .iter()
                 .zip(layer.mixer.held())
                 .map(|(b, h)| part_of(b, h))
                 .collect();
             let own: Vec<&[f32]> = own.iter().map(Vec::as_slice).collect();
-            layer.mixer.load(ls, pos, &own)?;
+            layer.mixer.load(gpu, ls, pos, &own)?;
         }
         Ok(())
     }

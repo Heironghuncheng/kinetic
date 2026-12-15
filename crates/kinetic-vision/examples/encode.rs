@@ -6,7 +6,10 @@
 //!
 //! `rainbow:N` is the unnormalized N x N test pattern of `llama-mtmd-debug
 //! --image rainbow -n N`, fed to the encoder as is. Built with `--features
-//! cuda`, a third argument `cuda` encodes on the GPU too and compares.
+//! cuda`, a third argument `cuda` encodes on the GPU too and compares. A
+//! third argument `compare=<file>` compares with llama.cpp's embeddings for
+//! the same image, written by `llama-mtmd-cli` with
+//! `MTMD_DEBUG_EMBEDDINGS=<file>`.
 
 use std::time::Instant;
 
@@ -51,8 +54,12 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         prepared.as_secs_f64() * 1e3,
         encoded.as_secs_f64() * 1e3
     );
+    let third = args.next();
+    if let Some(path) = third.as_deref().and_then(|a| a.strip_prefix("compare=")) {
+        compare(&e.rows, path)?;
+    }
     #[cfg(feature = "cuda")]
-    if args.next().as_deref() == Some("cuda") {
+    if third.as_deref() == Some("cuda") {
         let mut encoder = encoder;
         encoder.use_cuda()?;
         encoder.encode(&pixels)?;
@@ -71,6 +78,37 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             diff.fold(0.0f32, |m, d| if d.is_nan() { f32::NAN } else { m.max(d) })
         );
     }
+    Ok(())
+}
+
+/// The largest difference from the rows llama.cpp dumps to the file
+/// `MTMD_DEBUG_EMBEDDINGS` names: two i32 (tokens, width), then the f32s.
+fn compare(rows: &[f32], path: &str) -> Result<(), Box<dyn std::error::Error>> {
+    let bytes = std::fs::read(path)?;
+    let theirs: Vec<f32> = bytes[8..]
+        .chunks_exact(4)
+        .map(|b| f32::from_le_bytes(b.try_into().unwrap()))
+        .collect();
+    if theirs.len() != rows.len() {
+        return Err(format!("{path} has {} values, ours {}", theirs.len(), rows.len()).into());
+    }
+    let width = u32::from_le_bytes(bytes[4..8].try_into().unwrap()) as usize;
+    let diff: Vec<f32> = rows
+        .iter()
+        .zip(&theirs)
+        .map(|(a, b)| (a - b).abs())
+        .collect();
+    let (at, max) = diff
+        .iter()
+        .enumerate()
+        .fold((0, 0.0f32), |m, (i, &d)| if d > m.1 { (i, d) } else { m });
+    let mean = diff.iter().map(|&d| d as f64).sum::<f64>() / diff.len() as f64;
+    let scale = theirs.iter().fold(0.0f32, |m, v| m.max(v.abs()));
+    let sum: f64 = theirs.iter().map(|&v| v as f64).sum();
+    println!(
+        "llama.cpp sum {sum:.6}; |ours - theirs| mean {mean:.5}, max {max:.5} at token {} of max |value| {scale:.3}",
+        at / width
+    );
     Ok(())
 }
 

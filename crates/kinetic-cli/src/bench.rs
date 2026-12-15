@@ -324,6 +324,7 @@ fn measure<P: Backend, D: Backend>(
         grammar: None,
         images: &[],
         logprobs: None,
+        follow: None,
     };
     let mut ignore = |_: &[u32]| true;
 

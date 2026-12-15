@@ -40,9 +40,17 @@ speed-up ever changes the answer.
 Until 0.2 we ship small 0.1.x updates often, each with fixes and new models. The bar shows how
 far the next one is, and it moves with the commits that move it.
 
-### Out now: 0.1.1
+### Out now: 0.1.1 (15.12.2026)
 
-Inkling 2 Mini on NVIDIA GPUs through CUDA and on AMD GPUs through Vulkan, also on cards
+Qwen4 35B A3B on NVIDIA GPUs with 6 GB and on the CPU, images included, with long prompts
+read in tiles on the GPU and drafts from RadixArk's DFlash2 drafter; XLC-1, which keeps the
+keys and values of Qwen4's sparse attention in host memory and on disk with the same tokens
+as keeping them on the GPU; images and sound for LFM3; receipts checked in one pass and across
+devices; a console in the browser that shows the model as it runs; Phi-3 on CUDA and Vulkan,
+`--split-mode row` over two GPUs, and a prompt cache sized by the machine. Everything else is
+in the [changelog](CHANGELOG.md).
+
+The first 0.1.1 (27.11.2026) brought Inkling 2 Mini on NVIDIA GPUs through CUDA and on AMD GPUs through Vulkan, also on cards
 with 6 GB; macOS on Apple Silicon, on the CPU and on the GPU through Metal; older NVIDIA GPUs
 (Pascal, Volta), several GPUs for one model with `--gpus`, and AMD's GCN and Vega GPUs;
 drafting that no longer slows down models split between the GPU and the CPU; a home screen
@@ -58,6 +66,9 @@ Still known:
   than llama.cpp's; up to 8,000 tokens Kinetic is ahead.
 - Inkling 2 has no image input yet.
 - `--gpus` spreads dense models only.
+- On a 6 GB GPU, drafts pay for Qwen4 on code edits but not yet in free chat: a verify pass of
+  several tokens still pulls new experts from system memory for each of them.
+- XLC-1's block cache does not scale to a 1M-token prompt yet; streamed prompt attention is next.
 
 ### Next: 0.1.2
 
@@ -66,8 +77,8 @@ Still known:
 - [ ] Gemma 4 26B A4B on the GPU
 - [ ] Long drafts for every mixture-of-experts and dense model
 - [ ] DSpark drafters as a draft source for RAD-1 ([#42](https://github.com/Veloresearch/kinetic/pull/42))
-- [ ] Phi-3 ([#39](https://github.com/Veloresearch/kinetic/pull/39))
-- [ ] Every layer split over two GPUs ([#40](https://github.com/Veloresearch/kinetic/pull/40))
+- [x] Phi-3 ([#39](https://github.com/Veloresearch/kinetic/pull/39))
+- [x] Every layer split over two GPUs ([#40](https://github.com/Veloresearch/kinetic/pull/40))
 - [ ] LFM2.5 MoE on Vulkan matching the CPU
 - [ ] A live engine panel in the terminal screen
 - [ ] Long context on small GPUs: an 8-bit context cache as an option
@@ -223,7 +234,7 @@ name: `kinetic run qwen3:0.6b "Hi"`.
 ## Contents
 
 [What makes it fast](#what-makes-it-fast), [Switching from llama.cpp](#switching-from-llamacpp),
-[Chat in the terminal](#chat-in-the-terminal), [Use it from your app](#use-it-from-your-app),
+[Chat in the terminal](#chat-in-the-terminal), [The console](#the-console), [Use it from your app](#use-it-from-your-app),
 [Supported models](#supported-models), [Devices](#devices), [Benchmarks](#benchmarks),
 [Privacy](#privacy), [FAQ](#faq), [Roadmap](#roadmap), [Contributing](#contributing).
 
@@ -415,6 +426,23 @@ and [every llama.cpp flag](docs/src/llama-flags-table.md).
 
 <p align="right"><sub><a href="#top">Back to top</a></sub></p>
 
+## The console
+
+```sh
+kinetic serve model.gguf --open
+```
+
+`kinetic serve` also serves a page at `/console`, and `--open` (or the Console tile on the home
+screen) opens it in your browser. It draws the model as a block of layers you can turn and
+open: which weights sit on the GPU, in memory or on disk, and, for a mixture of experts, the
+experts the GPU holds right now and the ones each token picks. Beside it: speed while it writes
+and reads, how often an expert was already on the GPU, where a token's time goes, the last
+requests with sorting, a chat that shows tokens per second, and a card to share what your
+machine measured. The page is part of the binary and loads nothing from the internet;
+`/console/model`, `/console/stats` and `/console/requests` give the same data as JSON.
+
+<p align="right"><sub><a href="#top">Back to top</a></sub></p>
+
 ## Chat in the terminal
 
 ```sh
@@ -433,7 +461,7 @@ code blocks with highlighting. `/raw` shows the plain text for copying.
 
 <img src="assets/demos/markdown.gif" alt="kinetic chat drawing an answer as Markdown: a table and highlighted Rust code" width="100%">
 
-**Images.** Qwen3.5 and Gemma 4 see images through their vision projector,
+**Images.** Qwen3.5, Gemma 4 and LFM3-VL see images through their vision projector,
 stored with the model or given with `--mmproj`. `/image PATH` attaches a
 file; `/image` alone takes the image on the clipboard.
 
@@ -462,8 +490,10 @@ kinetic verify-receipt answer.json
 Because nothing outside the request changes the output, an answer can come
 with a receipt: the model file's hash, the build, the device class, the
 exact prompt tokens, every sampling setting with the seed and the output
-tokens, optionally signed with an Ed25519 key. `verify-receipt` reruns it
-and reports `identical` or the first token that differs. Ask for one with
+tokens, optionally signed with an Ed25519 key. `verify-receipt` checks it
+in one pass over the recorded tokens and reports `identical` or the first token that differs;
+`--any-device` checks a receipt made on another kind of device by logit margin, and the server
+does the same at `POST /v1/receipts/verify`. Ask for one with
 `--receipt`, `/receipt` in chat or `"receipt": true` on the API.
 
 <img src="assets/demos/receipt.gif" alt="kinetic verify-receipt rerunning an answer and printing identical, 59 of 59 output tokens" width="100%">
@@ -537,7 +567,7 @@ way.
 **Embeddings and reranking.** An embedding model (BGE, nomic-embed,
 EmbeddingGemma, Qwen3-Embedding) answers `/v1/embeddings`; Qwen3-Reranker
 answers `/v1/rerank`. **Images.** With `--mmproj`, chat requests carry
-images for Qwen3.5 and Gemma 4, as inline data only: the server never
+images for Qwen3.5, Gemma 4 and LFM3-VL, as inline data only: the server never
 fetches a URL.
 
 <p align="center">
@@ -568,6 +598,7 @@ Examples: [Python, C and Rust](https://veloresearch.github.io/kinetic/bindings.h
 
 | Family | GGUF architecture | Notes |
 |---|---|---|
+| Qwen4 35B A3B | `qwen4exp` | mixture of experts with sparse attention and a 1M-token window; CPU and CUDA, experts split between the GPU and the CPU; images; drafts from DFlash2 and its MTP block; XLC-1 long context |
 | Qwen3.5, dense and MoE | `qwen35`, `qwen35moe` | drafts from its MTP block, images |
 | Inkling 2 Mini | `inkling2_loop`, `inkling2` | mixture of experts; CPU, CUDA and Vulkan, experts split between the GPU and the CPU |
 | Gemma 4 | `gemma4` | E2B and E4B with images, 12B and 31B; the 26B A4B mixture of experts on the CPU |
@@ -575,7 +606,7 @@ Examples: [Python, C and Rust](https://veloresearch.github.io/kinetic/bindings.h
 | Llama 3, Mistral, Mistral Nemo, SmolLM2 | `llama` | |
 | Microsoft Phi-3 Mini 4K Instruct | `phi3` | Tested on CPU, CUDA and Vulkan with Microsoft's Q4_K_M GGUF. 128K is not supported |
 | Gemma 3 | `gemma3` | |
-| LFM3, LFM2 | `lfm3`, `lfm2` | convolution and attention |
+| LFM3, LFM2 | `lfm3`, `lfm2` | convolution and attention; LFM3-VL with images, LFM3-Omni with images and sound |
 | Granite 3 and 4.0 | `granite`, `granitehybrid`, `granitemoe` | dense, hybrid, MoE |
 | OLMo 2, Falcon-H1 | `olmo2`, `falcon-h1` | |
 | EXAONE 4.0, ERNIE 4.5, Hunyuan | `exaone4`, `ernie4_5`, `hunyuan-dense` | |
@@ -585,7 +616,9 @@ Examples: [Python, C and Rust](https://veloresearch.github.io/kinetic/bindings.h
 | Qwen3-Reranker | `qwen3` | `/v1/rerank` |
 
 Images need the model's vision projector (`mmproj`): `qwen3vl_merger` for
-Qwen3.5, `gemma4v` for Gemma 4.
+Qwen4 and Qwen3.5, `gemma4v` for Gemma 4, `lfm3vl` for LFM3-VL and LFM3-Omni. Sound
+needs an audio tower in the projector: `lfm3a` for LFM3-Omni and
+LFM3-Audio.
 
 **Weights:** F32, F16, BF16, Q8_0, Q4_0, Q4_1, Q5_0, Q5_1, the K-quants
 (Q2_K to Q6_K), the IQ formats (IQ1_S to IQ4_XS), TQ1_0, TQ2_0, MXFP4, NVFP4,
@@ -607,6 +640,12 @@ kinetic serve model.gguf -c 131072 --rope-scaling yarn --rope-scale 4 --yarn-ori
 ```
 
 `--rope-freq-base` sets the rotary base for NTK-aware scaling.
+
+For models whose attention picks blocks of the context, like Qwen4, **XLC-1** keeps the keys
+and values in system memory and on disk, with a cache of blocks on the GPU, and gives the same
+tokens as keeping them all on the GPU. `--kv-store` rounds them to fit far longer contexts
+(keys at 2 bits and values at three levels take 7.3x less; recorded in receipts, never on by
+default). How it works and what we measured: [How it is fast](https://veloresearch.github.io/kinetic/how-it-is-fast.html).
 
 ### .ktc files
 

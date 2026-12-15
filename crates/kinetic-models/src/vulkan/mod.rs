@@ -26,6 +26,7 @@ mod moe;
 mod mtp;
 mod network;
 mod offload;
+mod places;
 mod relative;
 mod rope;
 mod short_conv;
@@ -262,6 +263,11 @@ impl<'m> VulkanModel<'m> {
                 "per-layer inputs are not supported on Vulkan yet".into(),
             ));
         }
+        if model.streams.is_some() {
+            return Err(LoadError(
+                "a residual of several streams is not supported on Vulkan yet".into(),
+            ));
+        }
         let e = &model.embd;
         dequantize_row(e.ty, e.data, 0, &mut vec![0.0; e.cols])
             .map_err(|_| LoadError(format!("{} embeddings are not supported", e.ty)))?;
@@ -296,6 +302,7 @@ impl<'m> VulkanModel<'m> {
         let mtp = model
             .mtp
             .as_ref()
+            .filter(|m| m.streams.is_none())
             .map(|m| VulkanMtp::upload(&gpu, m, &mut ropes))
             .transpose()?;
         Ok(VulkanModel {
