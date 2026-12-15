@@ -9,7 +9,7 @@ use kinetic_quant::{Matrix, TensorType};
 use super::{form, Gpu};
 use crate::blocks::{scale_offsets, Experts, Gating, Glu, Job, Moe};
 
-pub(super) fn gpu() -> Option<Gpu> {
+fn gpu() -> Option<Gpu> {
     let ctx = Context::new(Device::get(0).ok()?).ok()?;
     Gpu::new(ctx).ok()
 }
@@ -26,7 +26,7 @@ fn random_bytes(len: usize, seed: &mut u64) -> Vec<u8> {
 }
 
 /// Random blocks of `ty` with small f16 scales, for `count` experts.
-pub(super) fn random_experts(
+fn random_experts(
     ty: TensorType,
     rows: usize,
     cols: usize,
@@ -168,7 +168,7 @@ fn device_experts_equal_host_experts_bit_for_bit() {
         let mut hq = DeviceBuffer::<i8>::new(&g.ctx, tokens * d).unwrap();
         let mut hd = DeviceBuffer::<f32>::new(&g.ctx, tokens * d / 16).unwrap();
         let (gate_dev, down_dev) = (form::device_type(gate_ty), form::device_type(down_ty));
-        super::quantize(k, gate_dev, &hs, 0..tokens, d, &mut hq, &mut hd, stream).unwrap();
+        super::quantize(k, gate_dev, &hs, tokens, d, &mut hq, &mut hd, stream).unwrap();
         let mut act = DeviceBuffer::<f32>::new(&g.ctx, a * f).unwrap();
         let mut ups = DeviceBuffer::<f32>::new(&g.ctx, a * f).unwrap();
         let mut actq = DeviceBuffer::<i8>::new(&g.ctx, a * f).unwrap();
@@ -209,15 +209,15 @@ fn device_experts_equal_host_experts_bit_for_bit() {
                     .unwrap();
                 let mut uq = DeviceBuffer::<i8>::new(&g.ctx, tokens * d).unwrap();
                 let mut ud = DeviceBuffer::<f32>::new(&g.ctx, tokens * d / 16).unwrap();
-                super::quantize(k, up_dev, &hs, 0..tokens, d, &mut uq, &mut ud, stream).unwrap();
+                super::quantize(k, up_dev, &hs, tokens, d, &mut uq, &mut ud, stream).unwrap();
                 let xu = Q8kRows { qs: &uq, ds: &ud };
                 let p = product(up_dev, Some(&inputs), ge, None, f, d);
                 k.moe_product(&p, arena, &tables, &xu, &mut ups, stream)
                     .unwrap();
-                k.moe_glu(&mut act, &ups, 0..a * f, situ_of(glu), stream)
+                k.moe_glu(&mut act, &ups, a * f, situ_of(glu), stream)
                     .unwrap();
             }
-            super::quantize(k, down_dev, &act, 0..a, f, &mut actq, &mut actd, stream).unwrap();
+            super::quantize(k, down_dev, &act, a, f, &mut actq, &mut actd, stream).unwrap();
             let x = Q8kRows {
                 qs: &actq,
                 ds: &actd,

@@ -1,4 +1,3 @@
-use std::ops::Range;
 use std::rc::Rc;
 
 use kinetic_quant::grids::{IQ1S_GRID, IQ2S_GRID, MXFP4_VALUES};
@@ -283,26 +282,25 @@ struct GluParams {
 }
 
 impl Kernels {
-    /// Queues `gate[i] = silu(gate[i]) * up[i]` over the values `range`,
+    /// Queues `gate[i] = silu(gate[i]) * up[i]` over the first `n` values,
     /// or SITU with the betas of `situ`: what a gated [`ExpertProduct`]
     /// gives, to the bit, from the two products run apart.
     pub fn moe_glu(
         &self,
         gate: &mut DeviceBuffer<f32>,
         up: &DeviceBuffer<f32>,
-        range: Range<usize>,
+        n: usize,
         situ: Option<(f32, f32)>,
         stream: &Stream,
     ) -> Result<()> {
-        gate.check_holds(range.end, "gate products")?;
-        up.check_holds(range.end, "up products")?;
-        let n = range.len();
+        gate.check_holds(n, "gate products")?;
+        up.check_holds(n, "up products")?;
         if n == 0 {
             return Ok(());
         }
         let params = GluParams {
-            gate: gate.ptr_at(range.start),
-            up: up.ptr_at(range.start),
+            gate: gate.device_ptr(),
+            up: up.device_ptr(),
             n: n as u32,
             situ: u32::from(situ.is_some()),
             beta: situ.map_or(0.0, |s| s.0),
@@ -430,12 +428,12 @@ impl Kernels {
         unsafe { launch_struct(&self.moe_assign, config, stream, &params) }
     }
 
-    /// Queues quantizing rows `rows` of `cols` values of `x`, `cols` a
-    /// multiple of [`Q8K_BLOCK`], into the same rows of `qs` and `ds`.
+    /// Queues quantizing `rows` rows of `cols` values of `x`, `cols` a
+    /// multiple of [`Q8K_BLOCK`], into `out`.
     pub fn quantize_q8k(
         &self,
         x: &DeviceBuffer<f32>,
-        rows: Range<usize>,
+        rows: usize,
         cols: usize,
         qs: &mut DeviceBuffer<i8>,
         ds: &mut DeviceBuffer<f32>,
@@ -446,19 +444,14 @@ impl Kernels {
                 "{cols} columns in blocks of {Q8K_BLOCK}"
             )));
         }
-        let (start, end) = (rows.start * cols, rows.end * cols);
-        x.check_holds(end, "quantized input")?;
-        qs.check_holds(end, "quantized values")?;
-        ds.check_holds(end / Q8K_BLOCK, "quantized scales")?;
-        let blocks = ((end - start) / Q8K_BLOCK) as u32;
+        let (n, blocks) = (rows * cols, (rows * cols / Q8K_BLOCK) as u32);
+        x.check_holds(n, "quantized input")?;
+        qs.check_holds(n, "quantized values")?;
+        ds.check_holds(blocks as usize, "quantized scales")?;
         if blocks == 0 {
             return Ok(());
         }
-        let (src, q, d) = (
-            x.ptr_at(start),
-            qs.ptr_at(start),
-            ds.ptr_at(start / Q8K_BLOCK),
-        );
+        let (src, q, d) = (x.device_ptr(), qs.device_ptr(), ds.device_ptr());
         let mut args = [arg(&src), arg(&q), arg(&d), arg(&blocks)];
         let config = LaunchConfig::linear(blocks.div_ceil(QUANTIZE_WARPS), QUANTIZE_WARPS * 32);
         // SAFETY: matches `quantize_q8k(const float*, int8_t*, float*,
@@ -466,33 +459,27 @@ impl Kernels {
         unsafe { self.quantize_q8k.launch(config, stream, &mut args) }
     }
 
-    /// Queues quantizing the values `range` of `x`, which start and end on
-    /// multiples of 32, into the same values of `qs` and, per block of 32,
-    /// the scale and the scale times the sum of the block into `ds`, as
-    /// GEMV inputs are quantized.
+    /// Queues quantizing the first `len` values of `x`, a multiple of 32,
+    /// into `qs` and, per block of 32, the scale and the scale times the
+    /// sum of the block into `ds`, as GEMV inputs are quantized.
     pub fn quantize_q8(
         &self,
         x: &DeviceBuffer<f32>,
-        range: Range<usize>,
+        len: usize,
         qs: &mut DeviceBuffer<i8>,
         ds: &mut DeviceBuffer<f32>,
         stream: &Stream,
     ) -> Result<()> {
-        if !range.start.is_multiple_of(32) || !range.end.is_multiple_of(32) {
-            return Err(Error::Shape(format!("values {range:?} in blocks of 32")));
+        if !len.is_multiple_of(32) {
+            return Err(Error::Shape(format!("{len} values in blocks of 32")));
         }
-        x.check_holds(range.end, "quantized input")?;
-        qs.check_holds(range.end, "quantized values")?;
-        ds.check_holds(range.end / 16, "quantized scales")?;
-        if range.is_empty() {
+        x.check_holds(len, "quantized input")?;
+        qs.check_holds(len, "quantized values")?;
+        ds.check_holds(len / 16, "quantized scales")?;
+        if len == 0 {
             return Ok(());
         }
-        let (src, q, d) = (
-            x.ptr_at(range.start),
-            qs.ptr_at(range.start),
-            ds.ptr_at(range.start / 16),
-        );
-        let n = range.len() as u32;
+        let (src, q, d, n) = (x.device_ptr(), qs.device_ptr(), ds.device_ptr(), len as u32);
         let mut args = [arg(&src), arg(&q), arg(&d), arg(&n)];
         let config = LaunchConfig::linear(n.div_ceil(256), 256);
         // SAFETY: matches `quantize_q8(const float*, int8_t*, float2*,

@@ -5,7 +5,6 @@
 //! loads a file from disk as a memory map and hands out tensor bytes
 //! only as views into that map, never as copies.
 
-mod advise;
 mod file_type;
 mod lock;
 mod reader;
@@ -22,7 +21,6 @@ use std::path::Path;
 
 use memmap2::{Mmap, MmapOptions};
 
-pub use advise::will_need;
 pub use kinetic_quant::TensorType;
 use reader::Reader;
 pub use value::Value;
