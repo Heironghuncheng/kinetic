@@ -9,8 +9,8 @@
 //! The text is cut to `tokens` tokens and read once; each question then
 //! starts from that state, cut back to the end of the text. With
 //! `KINETIC_REFERENCE` naming the output of another run, each answer of
-//! that run is also read back here, and the margin of its tokens printed:
-//! their logit over the best other one.
+//! that run is also read back here, and the margin of its tokens up to the
+//! end of the turn printed: their logit over the best other one.
 
 use std::cell::Cell;
 use std::time::Instant;
@@ -20,6 +20,10 @@ use kinetic_models::cuda::{CudaModel, CudaRunner, KvTiers, Placement};
 use kinetic_models::kv_blocks::{KvRounding, Rounding};
 use kinetic_models::warm::Runner;
 use kinetic_tokenizer::Tokenizer;
+
+/// Tokens of the text per call: a call returns a hidden row for each of
+/// its tokens, and cuts on the prefill grid change no bit.
+const PIECE: usize = 8192;
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     let args: Vec<String> = std::env::args().skip(1).collect();
@@ -55,7 +59,11 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     };
     let start = Instant::now();
     let gpu = CudaModel::load_with(&model, context, placement)?;
-    println!("loaded in {:.1}s", start.elapsed().as_secs_f64());
+    println!(
+        "loaded in {:.1}s; host: {}",
+        start.elapsed().as_secs_f64(),
+        host_memory()
+    );
     if let Some(t) = gpu.kv_tiers() {
         println!(
             "tiers: {} device blocks, {} MiB host per layer, file in {}",
@@ -72,12 +80,15 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let mut state = gpu.new_state()?;
     let (free, total) = gpu.memory_info()?;
     println!(
-        "device: {} MiB used, state {} MiB",
+        "device: {} MiB used, state {} MiB; host: {}",
         (total - free) >> 20,
-        gpu.state_bytes(&state) >> 20
+        gpu.state_bytes(&state) >> 20,
+        host_memory()
     );
     let start = Instant::now();
-    gpu.run_greedy(&mut state, &ids, false)?;
+    for piece in ids.chunks(PIECE) {
+        gpu.run_greedy(&mut state, piece, false)?;
+    }
     let secs = start.elapsed().as_secs_f64();
     println!(
         "prompt: {} tokens in {secs:.1}s, {:.1} tok/s, cpu {}",
@@ -90,6 +101,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let reference = std::env::var_os("KINETIC_REFERENCE")
         .map(std::fs::read_to_string)
         .transpose()?;
+    let im_end = *tok
+        .encode("<|im_end|>", true)
+        .last()
+        .ok_or("no end-of-turn token")?;
     for (q, question) in questions.lines().enumerate() {
         let asked = tok.encode(
             &format!("\n\nQuestion: {question}<|im_end|>\n<|im_start|>assistant\n<think>\n\n</think>\n\n"),
@@ -115,11 +130,16 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     row[t as usize] - best_other
                 })
                 .collect();
+            let end = answer
+                .iter()
+                .position(|&t| t == im_end)
+                .map_or(answer.len(), |p| p + 1);
+            let margins = &margins[..end];
             let least = margins.iter().copied().fold(f32::INFINITY, f32::min);
             let mean = margins.iter().sum::<f32>() / margins.len() as f32;
             let flipped = margins.iter().filter(|&&m| m < 0.0).count();
             println!(
-                "q{q} margins over the reference answer: least {least:.3}, mean {mean:.3}, {flipped} of {} tokens below 0",
+                "q{q} margins over the reference answer to its end of turn: least {least:.3}, mean {mean:.3}, {flipped} of {} tokens below 0",
                 margins.len()
             );
         }
@@ -153,7 +173,7 @@ fn report(gpu: &CudaModel, state: &mut kinetic_models::cuda::CudaState) {
     };
     let rate = |a: u64, b: u64| 100.0 * a as f64 / b.max(1) as f64;
     println!(
-        "  tiers: {} blocks asked, {:.1}% on the device, {} copied; host memory {:.1}% of {} fetches, {} file reads, {} file writes; {} positions rounded",
+        "  tiers: {} blocks asked, {:.1}% on the device, {} copied; host memory {:.1}% of {} fetches, {} file reads, {} file writes; {} positions rounded; {:.2}s staging",
         s.asked,
         rate(s.device_hits, s.asked),
         s.copied,
@@ -161,8 +181,24 @@ fn report(gpu: &CudaModel, state: &mut kinetic_models::cuda::CudaState) {
         s.store.hits + s.store.reads,
         s.store.reads,
         s.store.writes,
-        s.rounded
+        s.rounded,
+        s.staging_seconds
     );
+}
+
+/// This process's committed and resident memory, as Windows reports it,
+/// or "?".
+fn host_memory() -> String {
+    let script = format!(
+        "$p = Get-Process -Id {}; '{{0}} MiB committed, {{1}} MiB resident' -f [int]($p.PrivateMemorySize64 / 1MB), [int]($p.WorkingSet64 / 1MB)",
+        std::process::id()
+    );
+    std::process::Command::new("powershell")
+        .args(["-NoProfile", "-Command", &script])
+        .output()
+        .ok()
+        .and_then(|o| String::from_utf8(o.stdout).ok())
+        .map_or("?".into(), |s| s.trim().to_string())
 }
 
 /// The average load of the processors, as Windows reports it, or "?".
