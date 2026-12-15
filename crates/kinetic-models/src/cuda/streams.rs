@@ -4,7 +4,9 @@
 
 use std::ops::Range;
 
-use kinetic_cuda::{Batch, DeviceBuffer, DeviceMatrix, Flow, GemvInput, Graph, StreamShape};
+use kinetic_cuda::{
+    Batch, DeviceBuffer, DeviceMatrix, Flow, GemvInput, Graph, PinnedBuffer, Stream, StreamShape,
+};
 
 use super::experts::{ExpertWork, Offload};
 use super::layer::{CudaLayer, CudaMixer, LayerState};
@@ -349,9 +351,38 @@ impl StreamBuffers {
         self.wide.copy_range_to(0, out)
     }
 
-    /// Sets the streams of the first rows to `rows`, after the work queued.
-    pub fn write(&mut self, rows: &[f32]) -> kinetic_cuda::Result<()> {
-        self.wide.copy_range_from(0, rows)
+    /// Queues setting the streams of the first rows to `range` of `rows`.
+    ///
+    /// # Safety
+    ///
+    /// `range` of `rows` must not be written, nor `rows` freed, until the
+    /// stream has passed the copy.
+    pub unsafe fn load_from(
+        &mut self,
+        rows: &PinnedBuffer<f32>,
+        range: Range<usize>,
+        stream: &Stream,
+    ) -> kinetic_cuda::Result<()> {
+        // SAFETY: the caller vouches for `rows`.
+        unsafe { rows.upload(range, &mut self.wide, 0, stream) }
+    }
+
+    /// Queues copying the streams of the first `len` values into `rows`
+    /// from `at`.
+    ///
+    /// # Safety
+    ///
+    /// Those values of `rows` must not be read or written, nor `rows` freed,
+    /// until the stream has passed the copy.
+    pub unsafe fn save_to(
+        &self,
+        rows: &mut PinnedBuffer<f32>,
+        at: usize,
+        len: usize,
+        stream: &Stream,
+    ) -> kinetic_cuda::Result<()> {
+        // SAFETY: the caller vouches for `rows`.
+        unsafe { rows.download(at, &self.wide, 0..len, stream) }
     }
 
     pub fn size_bytes(&self) -> usize {

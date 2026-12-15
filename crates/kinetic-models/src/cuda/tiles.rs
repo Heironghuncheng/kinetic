@@ -17,7 +17,7 @@
 
 use std::ops::Range;
 
-use kinetic_cuda::Flow;
+use kinetic_cuda::{Flow, PinnedBuffer};
 
 use super::experts::{Next, Offload};
 use super::layer::CudaLayer;
@@ -45,13 +45,11 @@ impl CudaStreams {
         offload: &mut Offload,
         pos: usize,
         batches: &[&[u32]],
-        lent: bool,
+        (lent, rows): (bool, &mut PinnedBuffer<f32>),
         mut embed: impl FnMut(&mut Work, &[u32]) -> kinetic_cuda::Result<()>,
         mut done: impl FnMut(usize, &mut Work) -> kinetic_cuda::Result<()>,
     ) -> kinetic_cuda::Result<()> {
         let width = self.width();
-        let tokens: usize = batches.iter().map(|b| b.len()).sum();
-        let mut rows = vec![0.0; tokens * width];
         let routed = routed_layers(layers);
         let ran = (0..=routed.len()).try_for_each(|part| {
             let first = part.checked_sub(1).map_or(0, |p| routed[p] + 1);
@@ -66,7 +64,7 @@ impl CudaStreams {
             let mut at = 0;
             for (i, &batch) in batches.iter().enumerate() {
                 let n = batch.len();
-                let streams = &mut rows[at * width..(at + n) * width];
+                let streams = at * width..(at + n) * width;
                 work.batch.set(pos + at, batch, &gpu.stream)?;
                 offload.next = match i + 1 < batches.len() {
                     true => Next::Batch,
@@ -85,7 +83,7 @@ impl CudaStreams {
                     &routed,
                     part,
                     batch,
-                    streams,
+                    (&mut *rows, streams),
                     first..end,
                 )?;
                 if part == routed.len() {
@@ -98,12 +96,15 @@ impl CudaStreams {
             }
         });
         offload.next = Next::Layer;
+        gpu.stream.synchronize()?;
         ran
     }
 
     /// Runs part `part` of the batch in `work`, `tokens`, whose streams
-    /// wait in `streams` unless it is the first part, and leaves them there
-    /// unless it is the last; the layers `layers_in` belong to the part.
+    /// wait in the range of the rows given unless it is the first part, and
+    /// leaves them there unless it is the last; the layers `layers_in`
+    /// belong to the part. The streams go to and from the rows on the
+    /// stream, so the host does not wait for them.
     #[allow(clippy::too_many_arguments)]
     fn tile_part(
         &self,
@@ -115,7 +116,7 @@ impl CudaStreams {
         routed: &[usize],
         part: usize,
         tokens: &[u32],
-        streams: &mut [f32],
+        (rows, streams): (&mut PinnedBuffer<f32>, Range<usize>),
         layers_in: Range<usize>,
     ) -> kinetic_cuda::Result<()> {
         let Work {
@@ -129,7 +130,10 @@ impl CudaStreams {
         let b = b.as_mut().expect("a state of a model with streams");
         let experts = experts.as_mut().expect("a state of an expert model");
         if part > 0 {
-            b.write(streams)?;
+            // SAFETY: the batch's rows are written only by its own copy back
+            // at the end of the previous part, queued earlier on the stream,
+            // and the tile synchronizes the stream before it returns.
+            unsafe { b.load_from(rows, streams.clone(), &gpu.stream)? };
         }
         read_tables(model, layers, states, batch, tokens, layers_in)?;
         let mut run = Part {
@@ -148,7 +152,11 @@ impl CudaStreams {
         let s = &mut *run.scratch;
         moe.finish(part, gpu, s.h.values(), &mut s.y, run.experts, offload, n)?;
         self.absorb(gpu, layers, routed, part, &mut run, offload)?;
-        run.b.read(streams)
+        // SAFETY: as above; the next part's copy in is queued after this.
+        unsafe {
+            run.b
+                .save_to(rows, streams.start, streams.len(), &gpu.stream)
+        }
     }
 }
 
@@ -214,9 +222,13 @@ impl CudaModel<'_> {
         let st = self.streams.as_ref().expect("tiles need streams");
         let total: usize = batches.iter().map(|b| b.len()).sum();
         let w = self.hidden_width();
-        let per_tile = self.tile_batches();
+        let tiles = tiles_of(batches, self.tile_batches());
+        let tokens = |tile: &[&[u32]]| tile.iter().map(|b| b.len()).sum::<usize>();
+        let most = tiles.iter().map(|t| tokens(t)).max().unwrap_or(0);
+        // every batch's streams, between the layers of a tile
+        let mut rows = PinnedBuffer::new(&self.gpu.ctx, most * st.width())?;
         let mut done = 0;
-        for tile in batches.chunks(per_tile) {
+        for tile in tiles {
             let starts: Vec<usize> = tile
                 .iter()
                 .scan(done, |at, b| Some(std::mem::replace(at, *at + b.len())))
@@ -229,7 +241,7 @@ impl CudaModel<'_> {
                 offload,
                 state.pos,
                 tile,
-                lent,
+                (lent, &mut rows),
                 |work, tokens| self.embed(work, tokens),
                 |i, work| {
                     let (at, n) = (starts[i], tile[i].len());
@@ -246,10 +258,44 @@ impl CudaModel<'_> {
                     self.read_hidden(work, &mut out.hidden[at * w..][..n * w])
                 },
             )?;
-            let n: usize = tile.iter().map(|b| b.len()).sum();
+            let n = tokens(tile);
             state.pos += n;
             done += n;
         }
         Ok(())
+    }
+}
+
+/// `batches` in tiles of `per_tile`, the last joining the one before when
+/// it has less than half a tile's tokens, which would otherwise have every
+/// layer copied over for them.
+fn tiles_of<'a, 'b>(batches: &'a [&'b [u32]], per_tile: usize) -> Vec<&'a [&'b [u32]]> {
+    let mut tiles: Vec<&[&[u32]]> = batches.chunks(per_tile).collect();
+    let tokens = |tile: &[&[u32]]| tile.iter().map(|b| b.len()).sum::<usize>();
+    if let [.., full, last] = tiles[..] {
+        if 2 * tokens(last) < tokens(full) {
+            tiles.truncate(tiles.len() - 2);
+            tiles.push(&batches[batches.len() - full.len() - last.len()..]);
+        }
+    }
+    tiles
+}
+
+#[cfg(test)]
+mod tests {
+    use super::tiles_of;
+
+    #[test]
+    fn a_short_last_tile_joins_the_one_before() {
+        let (full, short) = ([0u32; 512], [0u32; 2]);
+        let mut batches = vec![&full[..]; 4];
+        batches.push(&short[..]);
+        let sizes = |b: &[&[u32]], per: usize| -> Vec<usize> {
+            tiles_of(b, per).iter().map(|t| t.len()).collect()
+        };
+        assert_eq!(sizes(&batches, 2), [2, 3]);
+        assert_eq!(sizes(&batches[..4], 2), [2, 2]);
+        assert_eq!(sizes(&batches[..4], 3), [4]);
+        assert_eq!(sizes(&[&full[..]; 5], 4), [5]);
     }
 }
