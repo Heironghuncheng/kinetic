@@ -24,6 +24,7 @@ mistral-nemo 09dd6ead331c2a38
 nomic-bert 3cac7769f71a6f86
 olmo2 9b3260f028d107b0
 phi3 99cb53bae257e3da
+phi3-medium d49fb786b60bdf90
 qwen2 72eac5e26498cca6
 qwen3 e2272e0b9fc8d887
 qwen35 98aa1ef1b6118523

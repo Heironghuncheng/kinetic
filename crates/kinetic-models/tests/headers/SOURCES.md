@@ -48,3 +48,4 @@ then add its row here and its digest with
 | `mistral-nemo.gguf` | [MaziyarPanahi/Mistral-Nemo-Instruct-2407-GGUF](https://huggingface.co/MaziyarPanahi/Mistral-Nemo-Instruct-2407-GGUF) | `Mistral-Nemo-Instruct-2407.Q4_K_M.gguf` | `eba4e7492de28b8ab2ff44b0bb819004181b3db4` |
 | `qwen4exp.gguf` | [unsloth/Qwen4-35B-A3B-GGUF](https://huggingface.co/unsloth/Qwen4-35B-A3B-GGUF) | `Qwen4-35B-A3B-UD-IQ2_XS-00001-of-00002.gguf` with `--with` the header of `-00002-of-00002.gguf` | |
 | `phi3.gguf` | [microsoft/Phi-3-mini-4k-instruct-gguf](https://huggingface.co/microsoft/Phi-3-mini-4k-instruct-gguf) | `Phi-3-mini-4k-instruct-q4.gguf` | `a64113399c2f6b8ad3e11c394733a2ddadaa7f33` |
+| `phi3-medium.gguf` | [tensorblock/Phi-3-medium-4k-instruct-GGUF](https://huggingface.co/tensorblock/Phi-3-medium-4k-instruct-GGUF) | `Phi-3-medium-4k-instruct-Q3_K_M.gguf` | `744299d7a5ff53bc76f5ed4846e11a63bd0f1682` |

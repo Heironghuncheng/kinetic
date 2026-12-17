@@ -45,7 +45,7 @@ The names are the GGUF `general.architecture` values.
 | `lfm2` | LFM2 | yes | yes |
 | `lfm2moe` | LFM2.5 mixture of experts, such as 8B-A1B (experimental, slower than llama.cpp on CUDA for now) | yes | yes, also larger than GPU memory |
 | `llama` | Llama 3, Mistral, Mistral Nemo, SmolLM2 and other models built like Llama | yes | yes |
-| `phi3` | Microsoft Phi-3 Mini 4K Instruct (official Q4_K_M). 128K is not supported | yes | yes |
+| `phi3` | Microsoft Phi-3 Mini 4K Instruct (official Q4_K_M) and Medium 4K Instruct (TensorBlock Q3_K_M). 128K is not supported | yes | yes |
 | `qwen2` | Qwen2.5 | yes | yes |
 | `qwen3` | Qwen3 | yes | yes |
 | `gemma3` | Gemma 3 | yes | yes |
@@ -61,8 +61,8 @@ The names are the GGUF `general.architecture` values.
 
 With `--device auto`, a model that cannot run on the GPU runs on the CPU and
 Kinetic prints why. Through Vulkan (`--device vulkan`), `llama`, `qwen2`,
-`qwen3`, `lfm3`, `qwen35` and Phi-3 Mini 4K models run today, and mixture-of-experts
-models such as Inkling 2; see [Devices](devices.md#vulkan).
+`qwen3`, `lfm3`, `qwen35` and Phi-3 4K (Mini and Medium) run today, and
+mixture-of-experts models such as Inkling 2; see [Devices](devices.md#vulkan).
 
 ### Embedding and ranking models
 

@@ -1,5 +1,5 @@
-//! Phi-3 Mini 4K: full attention with NeoX rotary positions and a SwiGLU
-//! feed-forward. The GGUF packs query, key and value in `attn_qkv`;
+//! Phi-3 Mini and Medium 4K: full attention with NeoX rotary positions and
+//! a SwiGLU feed-forward. The GGUF packs query, key and value in `attn_qkv`;
 //! `ffn_up` holds the gate first and the up projection second.
 
 use super::{Basics, Family, Stack};
@@ -41,12 +41,15 @@ fn build<'a>(l: &Loader<'a>, b: &Basics) -> Result<Stack<'a>, LoadError> {
     let n_head = l.usize("attention.head_count")?;
     let n_head_kv = l.usize_or("attention.head_count_kv", n_head)?;
     let n_ff = l.usize("feed_forward_length")?;
-    // Recent Mini 4K conversions write 2047, but llama.cpp uses full attention
+    // Some Mini and Medium 4K GGUFs write 2047, but llama.cpp uses full attention
     // for Phi-3 (ggml-org/llama.cpp#13676).
-    let mini = (d, n_layer, n_head, n_head_kv, n_ff) == (3072, 32, 32, 32, 8192);
+    let mini_or_medium = matches!(
+        (d, n_layer, n_head, n_head_kv, n_ff),
+        (3072, 32, 32, 32, 8192) | (5120, 40, 40, 10, 17920)
+    );
     let window = l.usize_or("attention.sliding_window", 0)?;
     if l.usize("context_length")? != 4096
-        || (window != 0 && !(mini && window == 2047))
+        || (window != 0 && !(mini_or_medium && window == 2047))
         || !matches!(rope_scale, 0.0 | 1.0)
         || l.header()
             .arch_key("rope.scaling.type")
