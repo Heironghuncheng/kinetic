@@ -17,6 +17,24 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 
 use kinetic_gguf::testing::Header;
+use kinetic_gguf::{Gguf, Value};
+
+#[test]
+fn phi3_mini_4k_keeps_full_attention() {
+    let header = |window| {
+        let mut g = Gguf::parse_header(include_bytes!("headers/phi3.gguf")).unwrap();
+        g.metadata
+            .push(("phi3.attention.sliding_window".into(), Value::U32(window)));
+        Header::new(g)
+    };
+    let full = header(0);
+    let recent = header(2047);
+    assert_eq!(
+        kinetic_models::load(&recent).unwrap().state_bytes(4096),
+        kinetic_models::load(&full).unwrap().state_bytes(4096)
+    );
+    assert!(kinetic_models::load(&header(2048)).is_err());
+}
 
 fn fixtures() -> Vec<PathBuf> {
     let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/headers");

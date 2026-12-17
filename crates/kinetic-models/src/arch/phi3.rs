@@ -36,8 +36,17 @@ fn build<'a>(l: &Loader<'a>, b: &Basics) -> Result<Stack<'a>, LoadError> {
     } else {
         l.f32_or("rope.scale_linear", 1.0)?
     };
+    let d = b.d;
+    let n_layer = l.usize("block_count")?;
+    let n_head = l.usize("attention.head_count")?;
+    let n_head_kv = l.usize_or("attention.head_count_kv", n_head)?;
+    let n_ff = l.usize("feed_forward_length")?;
+    // Recent Mini 4K conversions write 2047, but llama.cpp uses full attention
+    // for Phi-3 (ggml-org/llama.cpp#13676).
+    let mini = (d, n_layer, n_head, n_head_kv, n_ff) == (3072, 32, 32, 32, 8192);
+    let window = l.usize_or("attention.sliding_window", 0)?;
     if l.usize("context_length")? != 4096
-        || l.usize_or("attention.sliding_window", 0)? != 0
+        || (window != 0 && !(mini && window == 2047))
         || !matches!(rope_scale, 0.0 | 1.0)
         || l.header()
             .arch_key("rope.scaling.type")
@@ -47,10 +56,6 @@ fn build<'a>(l: &Loader<'a>, b: &Basics) -> Result<Stack<'a>, LoadError> {
             "only Phi-3 4K with unscaled rotary embeddings and full attention is supported".into(),
         ));
     }
-    let d = b.d;
-    let n_layer = l.usize("block_count")?;
-    let n_head = l.usize("attention.head_count")?;
-    let n_head_kv = l.usize_or("attention.head_count_kv", n_head)?;
     if n_head == 0
         || n_head_kv == 0
         || !d.is_multiple_of(n_head)
@@ -66,7 +71,6 @@ fn build<'a>(l: &Loader<'a>, b: &Basics) -> Result<Stack<'a>, LoadError> {
     {
         return Err(LoadError("unsupported Phi-3 head or rotary size".into()));
     }
-    let n_ff = l.usize("feed_forward_length")?;
     let base = l.f32_or("rope.freq_base", 10_000.0)?;
     let kv_dim = n_head_kv * head_dim;
     if let Some(tensor) = l.header().tensors.iter().find(|tensor| {
